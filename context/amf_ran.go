@@ -119,13 +119,13 @@ func (ran *AmfRan) NewRanUe(ranUeNgapID int64) (*RanUe, error) {
 	self.RanUePool.Store(ranUe.AmfUeNgapId, &ranUe)
 	ran.Log.Infof("allocated amfuengapid: %d, ranuengapid:%d, ranue:%p", ranUe.AmfUeNgapId, ranUe.RanUeNgapId, ranUe)
 	// ran.Log.Infof("RanUeList size: %d", len(ran.RanUeList))
-	for i, ue := range ran.RanUeList {
-		if ue == nil {
-			ran.Log.Infof("RanUeList[%d] = nil", i)
-			continue
-		}
-		// ran.Log.Debugf("RanUeList[%d]: RanUeNgapId=%d AmfUeNgapId=%d", i, ue.RanUeNgapId, ue.AmfUeNgapId)
-	}
+	// for i, ue := range ran.RanUeList {
+	// 	if ue == nil {
+	// 		ran.Log.Infof("RanUeList[%d] = nil", i)
+	// 		continue
+	// 	}
+	// 	// ran.Log.Debugf("RanUeList[%d]: RanUeNgapId=%d AmfUeNgapId=%d", i, ue.RanUeNgapId, ue.AmfUeNgapId)
+	// }
 	return &ranUe, nil
 }
 
@@ -142,24 +142,48 @@ func (ran *AmfRan) RemoveAllUeInRan() {
 	}
 }
 
-func (ran *AmfRan) RanUeFindByRanUeNgapIDLocal(ranUeNgapID int64) *RanUe {
-	ran.RanUeListLock.RLock()
-	defer ran.RanUeListLock.RUnlock()
+// func (ran *AmfRan) RanUeFindByRanUeNgapIDLocal(ranUeNgapID int64) *RanUe {
+// 	ran.RanUeListLock.RLock()
+// 	defer ran.RanUeListLock.RUnlock()
 
-	// TODO - need fix..Make this map so search is fast
+// 	// TODO - need fix..Make this map so search is fast
+// 	for _, ranUe := range ran.RanUeList {
+// 		if ranUe == nil {
+// 			ran.Log.Error("ranue nil in the RanUeList")
+// 			return nil
+// 		}
+// 		if ranUe.RanUeNgapId == ranUeNgapID {
+// 			return ranUe
+// 		}
+// 	}
+// 	ran.Log.Infof("RanUe does not exist")
+// 	return nil
+// }
+
+func (ran *AmfRan) RanUeFindByRanUeNgapIDLocal(ranUeNgapID int64) *RanUe {
+	var found *RanUe
+	nilSeen := false
+
+	ran.RanUeListLock.RLock()
 	for _, ranUe := range ran.RanUeList {
 		if ranUe == nil {
-			ran.Log.Error("ranue nil in the RanUeList")
-			return nil
+			nilSeen = true
+			continue
 		}
 		if ranUe.RanUeNgapId == ranUeNgapID {
-			return ranUe
-		} else {
-			ran.Log.Debugf("RanUe lookup failed: RanUeNgapId=%d", ranUeNgapID)
+			found = ranUe
+			break
 		}
 	}
-	ran.Log.Infof("RanUe does not exist")
-	return nil
+	ran.RanUeListLock.RUnlock()
+
+	if nilSeen {
+		ran.Log.Error("nil entry in RanUeList")
+	}
+	if found == nil {
+		ran.Log.Infof("RanUe does not exist: RanUeNgapId=%d", ranUeNgapID)
+	}
+	return found
 }
 
 func (ran *AmfRan) RanUeFindByRanUeNgapID(ranUeNgapID int64) *RanUe {
