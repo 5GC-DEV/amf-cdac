@@ -502,22 +502,37 @@ func (ue *AmfUe) Remove() {
 
 	if len(ue.Supi) > 0 {
 		AMF_Self().UePool.Delete(ue.Supi)
-		count := 0
-		AMF_Self().UePool.Range(func(key, value interface{}) bool {
-			count++
-			return true
-		})
-		metrics.SetNoOfActiveSubStats(uint64(count))
 	}
 	if ue.EventChannel != nil {
 		ue.EventChannel.Event <- "quit"
 	}
 }
 
+func UpdateActiveSubscribersMetric() {
+	activeUE := 0
+	AMF_Self().UePool.Range(func(key, value interface{}) bool {
+		ue := value.(*AmfUe)
+		ue.Mutex.Lock()
+		// Count only connected UEs
+		for _, ranUe := range ue.RanUe {
+			if ranUe != nil {
+				activeUE++
+				break // Count each UE only once
+			}
+		}
+		ue.Mutex.Unlock()
+		return true
+	})
+	logger.ContextLog.Debugf("computed activeUE=%d", activeUE)
+	metrics.SetNoOfActiveSubStats(uint64(activeUE))
+	// metrics.GetMetrics().NoOfActiveSub.Set(float64(activeUE))
+}
+
 func (ue *AmfUe) DetachRanUe(anType models.AccessType) {
 	ue.Mutex.Lock()
-	defer ue.Mutex.Unlock()
 	delete(ue.RanUe, anType)
+	ue.Mutex.Unlock()
+	UpdateActiveSubscribersMetric()
 }
 
 func (ue *AmfUe) AttachRanUe(ranUe *RanUe) {

@@ -767,12 +767,13 @@ func HandleInitialRegistration(ue *context.AmfUe, anType models.AccessType) erro
 		gmm_message.SendRegistrationAccept(ue, anType, nil, nil, nil, nil, nil)
 		metrics.IncrementUeRegStats(context.AMF_Self().NfId, "success")
 		metrics.SetNoOfUeConnectionStats(context.AMF_Self().NfId, ue.Suci, ue.Guti, 1)
-		count := 0
-		context.AMF_Self().UePool.Range(func(key, value interface{}) bool {
-			count++
-			return true
-		})
-		metrics.SetNoOfActiveSubStats(uint64(count))
+		context.UpdateActiveSubscribersMetric()
+		// count := 0
+		// context.AMF_Self().UePool.Range(func(key, value interface{}) bool {
+		// 	count++
+		// 	return true
+		// })
+		// metrics.SetNoOfActiveSubStats(uint64(count))
 	} else {
 		// TS 23.502 4.12.2.2 10a ~ 13: if non-3gpp, AMF should send initial context setup request to N3IWF first,
 		// and send registration accept after receiving initial context setup response
@@ -975,7 +976,6 @@ func HandleMobilityAndPeriodicRegistrationUpdating(ue *context.AmfUe, anType mod
 				} else {
 					gmm_message.SendRegistrationAccept(ue, anType, pduSessionStatus,
 						reactivationResult, errPduSessionId, errCause, &ctxList)
-					metrics.IncrementUeRegStats(context.AMF_Self().NfId, "success")
 				}
 				switch requestData.N1MessageContainer.N1MessageClass {
 				case models.N1MessageClass_SM:
@@ -1084,7 +1084,6 @@ func HandleMobilityAndPeriodicRegistrationUpdating(ue *context.AmfUe, anType mod
 		if anType == models.AccessType__3_GPP_ACCESS {
 			gmm_message.SendRegistrationAccept(ue, anType, pduSessionStatus, reactivationResult,
 				errPduSessionId, errCause, &ctxList)
-			metrics.IncrementUeRegStats(context.AMF_Self().NfId, "success")
 		} else {
 			ngap_message.SendInitialContextSetupRequest(ue, anType, nil, &ctxList, nil, nil, nil)
 			registrationAccept, err := gmm_message.BuildRegistrationAccept(ue, anType,
