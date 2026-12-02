@@ -254,6 +254,7 @@ func Dispatch(conn net.Conn, msg []byte) {
 				Ran:       ran,
 				NgapMsg:   pdu,
 				SctplbMsg: nil,
+				Sqn:       sqn,
 			}
 			if ranUe.Ran != nil {
 				if ranUe.Ran.GnbId == ran.GnbId {
@@ -269,26 +270,26 @@ func Dispatch(conn net.Conn, msg []byte) {
 			t0 := time.Now()
 			eventChan.SubmitNgapMessage(ngapMsg)
 			amfUe.TxLog.Debugf("SubmitNgapMessage returned, duration=%v", time.Since(t0))
-		} else {
-			var procCode int64 = -1
-			switch pdu.Present {
-			case ngapType.NGAPPDUPresentInitiatingMessage:
-				if pdu.InitiatingMessage != nil {
-					procCode = pdu.InitiatingMessage.ProcedureCode.Value
-				}
-			case ngapType.NGAPPDUPresentSuccessfulOutcome:
-				if pdu.SuccessfulOutcome != nil {
-					procCode = pdu.SuccessfulOutcome.ProcedureCode.Value
-				}
-			case ngapType.NGAPPDUPresentUnsuccessfulOutcome:
-				if pdu.UnsuccessfulOutcome != nil {
-					procCode = pdu.UnsuccessfulOutcome.ProcedureCode.Value
-				}
-			}
-			logger.NgapLog.Debugf("ranUe context NOT FOUND, dispatching unmanaged: procedureCode=%v  time=%s",
-				procCode, time.Now().Format(time.RFC3339Nano))
-			go DispatchNgapMsg(ran, pdu, nil)
 		}
+	} else {
+		var procCode int64 = -1
+		switch pdu.Present {
+		case ngapType.NGAPPDUPresentInitiatingMessage:
+			if pdu.InitiatingMessage != nil {
+				procCode = pdu.InitiatingMessage.ProcedureCode.Value
+			}
+		case ngapType.NGAPPDUPresentSuccessfulOutcome:
+			if pdu.SuccessfulOutcome != nil {
+				procCode = pdu.SuccessfulOutcome.ProcedureCode.Value
+			}
+		case ngapType.NGAPPDUPresentUnsuccessfulOutcome:
+			if pdu.UnsuccessfulOutcome != nil {
+				procCode = pdu.UnsuccessfulOutcome.ProcedureCode.Value
+			}
+		}
+		logger.NgapLog.Debugf("ranUe context NOT FOUND, dispatching unmanaged: procedureCode=%v  time=%s",
+			procCode, time.Now().Format(time.RFC3339Nano))
+		go DispatchNgapMsg(ran, pdu, nil)
 	}
 }
 
