@@ -767,12 +767,13 @@ func HandleInitialRegistration(ue *context.AmfUe, anType models.AccessType) erro
 		gmm_message.SendRegistrationAccept(ue, anType, nil, nil, nil, nil, nil)
 		metrics.IncrementUeRegStats(context.AMF_Self().NfId, "success")
 		metrics.SetNoOfUeConnectionStats(context.AMF_Self().NfId, ue.Suci, ue.Guti, 1)
-		count := 0
-		context.AMF_Self().UePool.Range(func(key, value interface{}) bool {
-			count++
-			return true
-		})
-		metrics.SetNoOfActiveSubStats(uint64(count))
+		context.UpdateActiveSubscribersMetric()
+		// count := 0
+		// context.AMF_Self().UePool.Range(func(key, value interface{}) bool {
+		// 	count++
+		// 	return true
+		// })
+		// metrics.SetNoOfActiveSubStats(uint64(count))
 	} else {
 		// TS 23.502 4.12.2.2 10a ~ 13: if non-3gpp, AMF should send initial context setup request to N3IWF first,
 		// and send registration accept after receiving initial context setup response
@@ -975,7 +976,6 @@ func HandleMobilityAndPeriodicRegistrationUpdating(ue *context.AmfUe, anType mod
 				} else {
 					gmm_message.SendRegistrationAccept(ue, anType, pduSessionStatus,
 						reactivationResult, errPduSessionId, errCause, &ctxList)
-					metrics.IncrementUeRegStats(context.AMF_Self().NfId, "success")
 				}
 				switch requestData.N1MessageContainer.N1MessageClass {
 				case models.N1MessageClass_SM:
@@ -1084,7 +1084,6 @@ func HandleMobilityAndPeriodicRegistrationUpdating(ue *context.AmfUe, anType mod
 		if anType == models.AccessType__3_GPP_ACCESS {
 			gmm_message.SendRegistrationAccept(ue, anType, pduSessionStatus, reactivationResult,
 				errPduSessionId, errCause, &ctxList)
-			metrics.IncrementUeRegStats(context.AMF_Self().NfId, "success")
 		} else {
 			ngap_message.SendInitialContextSetupRequest(ue, anType, nil, &ctxList, nil, nil, nil)
 			registrationAccept, err := gmm_message.BuildRegistrationAccept(ue, anType,
@@ -1643,6 +1642,7 @@ func AuthenticationProcedure(ue *context.AmfUe, accessType models.AccessType) (b
 	ue.GmmLog.Infoln("ngKSI after 5G-AKA:", ue.NgKsi.Ksi)
 	gmm_message.SendAuthenticationRequest(ue.RanUe[accessType])
 	metrics.IncrementAuthReqStats(ue.Suci)
+	metrics.IncrementAuthReqStatsTotal()
 	return false, nil
 }
 
@@ -2218,6 +2218,7 @@ func HandleAuthenticationResponse(ue *context.AmfUe, accessType models.AccessTyp
 			} else {
 				gmm_message.SendAuthenticationReject(ue.RanUe[accessType], "")
 				metrics.IncrementUeAuthFailStats(context.AMF_Self().NfId, ue.Suci, ue.AusfId, "success")
+				metrics.IncrementUeAuthFailStatstotal()
 				return GmmFSM.SendEvent(ue.State[accessType], AuthFailEvent, fsm.ArgsType{
 					ArgAmfUe:      ue,
 					ArgAccessType: accessType,
@@ -2252,6 +2253,7 @@ func HandleAuthenticationResponse(ue *context.AmfUe, accessType models.AccessTyp
 			} else {
 				gmm_message.SendAuthenticationReject(ue.RanUe[accessType], "")
 				metrics.IncrementUeAuthFailStats(context.AMF_Self().NfId, ue.Suci, ue.AusfId, "success")
+				metrics.IncrementUeAuthFailStatstotal()
 				return GmmFSM.SendEvent(ue.State[accessType], AuthFailEvent, fsm.ArgsType{
 					ArgAmfUe:      ue,
 					ArgAccessType: accessType,
@@ -2328,11 +2330,13 @@ func HandleAuthenticationFailure(ue *context.AmfUe, anType models.AccessType,
 			ue.GmmLog.Warnln("Authentication Failure Cause: Mac Failure")
 			gmm_message.SendAuthenticationReject(ue.RanUe[anType], "")
 			metrics.IncrementUeAuthFailStats(context.AMF_Self().NfId, ue.Suci, ue.AusfId, "success")
+			metrics.IncrementUeAuthFailStatstotal()
 			return GmmFSM.SendEvent(ue.State[anType], AuthFailEvent, fsm.ArgsType{ArgAmfUe: ue, ArgAccessType: anType})
 		case nasMessage.Cause5GMMNon5GAuthenticationUnacceptable:
 			ue.GmmLog.Warnln("Authentication Failure Cause: Non-5G Authentication Unacceptable")
 			gmm_message.SendAuthenticationReject(ue.RanUe[anType], "")
 			metrics.IncrementUeAuthFailStats(context.AMF_Self().NfId, ue.Suci, ue.AusfId, "success")
+			metrics.IncrementUeAuthFailStatstotal()
 			return GmmFSM.SendEvent(ue.State[anType], AuthFailEvent, fsm.ArgsType{ArgAmfUe: ue, ArgAccessType: anType})
 		case nasMessage.Cause5GMMngKSIAlreadyInUse:
 			ue.GmmLog.Warnln("Authentication Failure Cause: NgKSI Already In Use")
@@ -2353,6 +2357,7 @@ func HandleAuthenticationFailure(ue *context.AmfUe, anType models.AccessType,
 				ue.GmmLog.Warnf("2 consecutive Synch Failure, terminate authentication procedure")
 				gmm_message.SendAuthenticationReject(ue.RanUe[anType], "")
 				metrics.IncrementUeAuthFailStats(context.AMF_Self().NfId, ue.Suci, ue.AusfId, "success")
+				metrics.IncrementUeAuthFailStatstotal()
 				return GmmFSM.SendEvent(ue.State[anType], AuthFailEvent, fsm.ArgsType{ArgAmfUe: ue, ArgAccessType: anType})
 			}
 
@@ -2542,8 +2547,6 @@ func HandleDeregistrationRequest(ue *context.AmfUe, anType models.AccessType,
 	if deregistrationRequest.GetSwitchOff() == 0 && ue.RanUe[anType] != nil {
 		gmm_message.SendDeregistrationAccept(ue.RanUe[anType])
 		metrics.IncrementUeDeregStats(context.AMF_Self().NfId, string(nas.MsgTypeDeregistrationRequestUEOriginatingDeregistration), "out", "success")
-	} else {
-		metrics.IncrementUeDeregStats(context.AMF_Self().NfId, string(nas.MsgTypeDeregistrationRequestUEOriginatingDeregistration), "out", "failure")
 	}
 
 	// TS 23.502 4.2.6, 4.12.3
