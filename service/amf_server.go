@@ -62,17 +62,7 @@ func (s *Server) HandleMessage(srv sdcoreAmfServer.NgapService_HandleMessageServ
 						rsp.GnbId = req.GnbId
 
 						// send nf(gnb) status notification
-						gnbStatus := mi.MetricEvent{
-							EventType: mi.CNfStatusEvt,
-							NfStatusData: mi.CNfStatus{
-								NfType:   mi.NfTypeGnb,
-								NfStatus: mi.NfStatusConnected, NfName: req.GnbId,
-							},
-						}
-
-						if err := metrics.StatWriter.PublishNfStatusEvent(gnbStatus); err != nil {
-							logger.GrpcLog.Errorf("error publishing NfStatusEvent: %v", err)
-						}
+						metrics.SetNfStatus(req.GnbId, string(mi.NfTypeGnb), true)
 					}
 				}
 				ran.Amf2RanMsgChan = Amf2RanMsgChan
@@ -83,30 +73,12 @@ func (s *Server) HandleMessage(srv sdcoreAmfServer.NgapService_HandleMessageServ
 				logger.GrpcLog.Infoln("gNB disconnected")
 				ngap.HandleSCTPNotificationLb(req.GnbId)
 				// send nf(gnb) status notification
-				gnbStatus := mi.MetricEvent{
-					EventType: mi.CNfStatusEvt,
-					NfStatusData: mi.CNfStatus{
-						NfType:   mi.NfTypeGnb,
-						NfStatus: mi.NfStatusDisconnected, NfName: req.GnbId,
-					},
-				}
-				if err := metrics.StatWriter.PublishNfStatusEvent(gnbStatus); err != nil {
-					logger.GrpcLog.Errorf("error publishing NfStatusEvent: %v", err)
-				}
+				metrics.SetNfStatus(req.GnbId, string(mi.NfTypeGnb), false)
 
 			case sdcoreAmfServer.MsgType_GNB_CONN:
 				logger.GrpcLog.Infoln("new gNB Connected")
 				// send nf(gnb) status notification
-				gnbStatus := mi.MetricEvent{
-					EventType: mi.CNfStatusEvt,
-					NfStatusData: mi.CNfStatus{
-						NfType:   mi.NfTypeGnb,
-						NfStatus: mi.NfStatusConnected, NfName: req.GnbId,
-					},
-				}
-				if err := metrics.StatWriter.PublishNfStatusEvent(gnbStatus); err != nil {
-					logger.GrpcLog.Errorf("error publishing NfStatusEvent: %v", err)
-				}
+				metrics.SetNfStatus(req.GnbId, string(mi.NfTypeGnb), true)
 
 			default:
 				ngap.DispatchLb(req, Amf2RanMsgChan)

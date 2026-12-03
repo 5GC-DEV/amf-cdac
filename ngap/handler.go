@@ -803,17 +803,7 @@ func HandleNGSetupRequest(ran *context.AmfRan, message *ngapType.NGAPPDU) {
 		metrics.SetNoOfActiveGnbStats(uint64(count))
 		metrics.IncrementGnbConnStats(ran.GnbId, ran.GnbIp, ran.Name)
 		// send nf(gnb) status notification
-		gnbStatus := mi.MetricEvent{
-			EventType: mi.CNfStatusEvt,
-			NfStatusData: mi.CNfStatus{
-				NfType:   mi.NfTypeGnb,
-				NfStatus: mi.NfStatusConnected,
-				NfName:   ran.GnbId,
-			},
-		}
-		if err := metrics.StatWriter.PublishNfStatusEvent(gnbStatus); err != nil {
-			ran.Log.Errorf("Could not publish NfStatusEvent: %v", err)
-		}
+		metrics.SetNfStatus(ran.GnbId, string(mi.NfTypeGnb), true)
 	} else {
 		ngap_message.SendNGSetupFailure(ran, cause)
 	}

@@ -66,16 +66,7 @@ func NewSupportedTAIList() []SupportedTAI {
 
 func (ran *AmfRan) Remove() {
 	// send nf(gnb) status notification
-	gnbStatus := mi.MetricEvent{
-		EventType: mi.CNfStatusEvt,
-		NfStatusData: mi.CNfStatus{
-			NfType:   mi.NfTypeGnb,
-			NfStatus: mi.NfStatusDisconnected, NfName: ran.GnbId,
-		},
-	}
-	if err := metrics.StatWriter.PublishNfStatusEvent(gnbStatus); err != nil {
-		ran.Log.Errorf("could not publish NfStatusEvent: %v", err)
-	}
+	metrics.SetNfStatus(ran.GnbId, string(mi.NfTypeGnb), false)
 
 	ran.SetRanStats(RanDisconnected)
 	ran.Log.Infof("remove RAN Context[ID: %+v]", ran.RanID())
