@@ -801,7 +801,7 @@ func HandleNGSetupRequest(ran *context.AmfRan, message *ngapType.NGAPPDU) {
 			return true
 		})
 		metrics.SetNoOfActiveGnbStats(uint64(count))
-		metrics.IncrementGnbConnStats(ran.GnbId, ran.GnbIp, ran.Name)
+		metrics.IncrementGnbConnStats()
 		// send nf(gnb) status notification
 		metrics.SetNfStatus(ran.GnbId, string(mi.NfTypeGnb), true)
 	} else {
@@ -1137,9 +1137,9 @@ func HandleUEContextReleaseComplete(ran *context.AmfRan, message *ngapType.NGAPP
 		err := ranUe.Remove()
 		if err != nil {
 			ran.Log.Errorln(err.Error())
-			metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "failure")
 		} else {
 			metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "success")
+			metrics.IncrementUeConnRelStatsTotal()
 		}
 		return
 	}
@@ -1258,26 +1258,17 @@ func HandleUEContextReleaseComplete(ran *context.AmfRan, message *ngapType.NGAPP
 	case context.UeContextN2NormalRelease:
 		ran.Log.Infof("Release UE[%s] Context : N2 Connection Release", amfUe.Supi)
 		// amfUe.DetachRanUe(ran.AnType)
-		err := ranUe.Remove()
-		if err != nil {
-			ran.Log.Errorln(err.Error())
-			metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "failure")
-		} else {
-			metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "success")
-		}
-
 		amfUe.PublishUeCtxtInfo()
 		context.StoreContextInDB(amfUe)
-	case context.UeContextReleaseUeContext:
-		ran.Log.Infof("Release UE[%s] Context : Release Ue Context", amfUe.Supi)
 		err := ranUe.Remove()
 		if err != nil {
 			ran.Log.Errorln(err.Error())
-			metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "failure")
 		} else {
 			metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "success")
+			metrics.IncrementUeConnRelStatsTotal()
 		}
-
+	case context.UeContextReleaseUeContext:
+		ran.Log.Infof("Release UE[%s] Context : Release Ue Context", amfUe.Supi)
 		// Valid Security is not exist for this UE then only delete AMfUe Context
 		if !amfUe.SecurityContextAvailable {
 			ran.Log.Infof("Valid Security is not exist for the UE[%s], so deleting AmfUe Context", amfUe.Supi)
@@ -1287,6 +1278,13 @@ func HandleUEContextReleaseComplete(ran *context.AmfRan, message *ngapType.NGAPP
 		} else {
 			amfUe.PublishUeCtxtInfo()
 			context.StoreContextInDB(amfUe)
+			err := ranUe.Remove()
+			if err != nil {
+				ran.Log.Errorln(err.Error())
+				metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "failure")
+			} else {
+				metrics.IncrementUeConnRelStats(context.AMF_Self().NfId, strconv.FormatInt(ranUe.RanUeNgapId, 10), "in", "success")
+			}
 		}
 	case context.UeContextReleaseDueToNwInitiatedDeregistraion:
 		ran.Log.Infof("Release UE[%s] Context Due to Nw Initiated: Release Ue Context", amfUe.Supi)
@@ -3419,9 +3417,11 @@ func HandlePathSwitchRequest(ran *context.AmfRan, message *ngapType.NGAPPDU) {
 		ngap_message.SendPathSwitchRequestFailure(ran, sourceAMFUENGAPID.Value, rANUENGAPID.Value,
 			&pduSessionResourceReleasedListPSFail, nil)
 		metrics.IncrementXnHandoverFailStats(context.AMF_Self().NfId, amfUe.Suci, ran.GnbIp, "success")
+		metrics.IncrementXnHandoverFailStatsTotal()
 	} else {
 		ngap_message.SendPathSwitchRequestFailure(ran, sourceAMFUENGAPID.Value, rANUENGAPID.Value, nil, nil)
 		metrics.IncrementXnHandoverFailStats(context.AMF_Self().NfId, amfUe.Suci, ran.GnbIp, "success")
+		metrics.IncrementXnHandoverFailStatsTotal()
 	}
 }
 
@@ -3588,6 +3588,7 @@ func HandleHandoverRequestAcknowledge(ran *context.AmfRan, message *ngapType.NGA
 			}
 			ngap_message.SendHandoverPreparationFailure(sourceUe, *cause, nil)
 			metrics.IncrementN2HandoverFailStats(context.AMF_Self().NfId, amfUe.Suci, ran.GnbIp, "success")
+			metrics.IncrementN2HandoverFailStatsTotal()
 			return
 		}
 		ngap_message.SendHandoverCommand(sourceUe, pduSessionResourceHandoverList, pduSessionResourceToReleaseList,
@@ -5117,4 +5118,26 @@ func buildCriticalityDiagnosticsIEItem(ieCriticality aper.Enumerated, ieID int64
 	}
 
 	return item
+}
+
+func RemoveAllSessionInRan(ran *context.AmfRan) {
+	logger.ContextLog.Debug("RemoveAllSessionInRan")
+	for _, ranUe := range ran.RanUeList {
+		amfUe := ranUe.AmfUe
+		if amfUe == nil {
+			continue // RanUe never got associated with an AmfUe, nothing to release
+		}
+		amfUe.SmContextList.Range(func(key, value interface{}) bool {
+			smContext := value.(*context.SmContext)
+			detail, err := consumer.SendReleaseSmContextRequest(
+				amfUe, smContext, nil, "", nil,
+			)
+			if err != nil {
+				ranUe.Log.Errorf("Send ReleaseSmContextRequest Error[%s]", err.Error())
+			} else if detail != nil {
+				ranUe.Log.Errorf("Send ReleaseSmContextRequest Error[%s]", detail.Cause)
+			}
+			return true
+		})
+	}
 }

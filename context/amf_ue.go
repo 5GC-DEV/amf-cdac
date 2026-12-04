@@ -67,6 +67,7 @@ const (
 type AmfUe struct {
 	Mutex       sync.Mutex `json:"mutex,omitempty" yaml:"mutex" bson:"mutex,omitempty"`
 	StateMu     sync.RWMutex
+	RanUeMu     sync.RWMutex
 	SmctxlistMu sync.RWMutex
 	// Mutex sync.RWMutex `json:"-"`
 	/* the AMF which serving this AmfUe now */
@@ -212,10 +213,11 @@ type AmfUe struct {
 	// GmmLog      *logrus.Entry `json:"gmmLog,omitempty" yaml:"gmmLog" bson:"gmmLog,omitempty"`
 	// TxLog       *logrus.Entry `json:"txLog,omitempty" yaml:"txLog" bson:"txLog,omitempty"`
 	// ProducerLog *logrus.Entry `json:"producerLog,omitempty" yaml:"producerLog" bson:"producerLog,omitempty"`
-	NASLog      *zap.SugaredLogger `json:"-"`
-	GmmLog      *zap.SugaredLogger `json:"-"`
-	TxLog       *zap.SugaredLogger `json:"-"`
-	ProducerLog *zap.SugaredLogger `json:"-"`
+	NASLog         *zap.SugaredLogger `json:"-"`
+	GmmLog         *zap.SugaredLogger `json:"-"`
+	TxLog          *zap.SugaredLogger `json:"-"`
+	ProducerLog    *zap.SugaredLogger `json:"-"`
+	Skipentryevent bool
 }
 
 func (ue *AmfUe) MarshalJSON() ([]byte, error) {
@@ -224,6 +226,7 @@ func (ue *AmfUe) MarshalJSON() ([]byte, error) {
 	smCtxListVal := make(map[string]SmContext)
 	var ranUeNgapIDVal, amfUeNgapIDVal int64
 	var gnbId string
+	ue.RanUeMu.RLock()
 	if ue.RanUe != nil && ue.RanUe[models.AccessType__3_GPP_ACCESS] != nil {
 		gnbId = ue.RanUe[models.AccessType__3_GPP_ACCESS].Ran.GnbId
 		if ue.RanUe[models.AccessType__3_GPP_ACCESS] != nil {
@@ -231,6 +234,7 @@ func (ue *AmfUe) MarshalJSON() ([]byte, error) {
 			amfUeNgapIDVal = ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId
 		}
 	}
+	ue.RanUeMu.RUnlock()
 	ue.StateMu.RLock()
 	for access, state := range ue.State {
 		stateVal[access] = string(state.Current())
@@ -314,7 +318,8 @@ func (ue *AmfUe) UnmarshalJSON(data []byte) error {
 	if !ok {
 		logger.ContextLog.Warnln("Ran Connection is not Exist with GnbID: ", aux.RanId)
 	}
-	ue.StateMu.RLock()
+	ue.StateMu.Lock()
+	ue.RanUeMu.Lock()
 	for index, states := range aux.State {
 		ue.State[index] = fsm.NewState(fsm.StateType(states))
 		if ue.RanUe[index] == nil {
@@ -328,7 +333,8 @@ func (ue *AmfUe) UnmarshalJSON(data []byte) error {
 			ue.RanUe[index].Ran = ran
 		}
 	}
-	ue.StateMu.RUnlock()
+	ue.RanUeMu.Unlock()
+	ue.StateMu.Unlock()
 	for key, val := range aux.SmCtxList {
 		keyVal, err := strconv.ParseInt(key, 10, 32)
 		if err != nil {
@@ -376,6 +382,7 @@ type NgapMsg struct {
 	SctplbMsg *sdcoreAmfServer.SctplbMessage
 	NgapMsg   *ngapType.NGAPPDU
 	Ran       *AmfRan
+	Sqn       int
 }
 
 type SbiResponseMsg struct {
@@ -500,22 +507,37 @@ func (ue *AmfUe) Remove() {
 
 	if len(ue.Supi) > 0 {
 		AMF_Self().UePool.Delete(ue.Supi)
-		count := 0
-		AMF_Self().UePool.Range(func(key, value interface{}) bool {
-			count++
-			return true
-		})
-		metrics.SetNoOfActiveSubStats(uint64(count))
 	}
 	if ue.EventChannel != nil {
 		ue.EventChannel.Event <- "quit"
 	}
 }
 
+func UpdateActiveSubscribersMetric() {
+	activeUE := 0
+	AMF_Self().UePool.Range(func(key, value interface{}) bool {
+		ue := value.(*AmfUe)
+		ue.Mutex.Lock()
+		// Count only connected UEs
+		for _, ranUe := range ue.RanUe {
+			if ranUe != nil {
+				activeUE++
+				break // Count each UE only once
+			}
+		}
+		ue.Mutex.Unlock()
+		return true
+	})
+	logger.ContextLog.Debugf("computed activeUE=%d", activeUE)
+	metrics.SetNoOfActiveSubStats(uint64(activeUE))
+	// metrics.GetMetrics().NoOfActiveSub.Set(float64(activeUE))
+}
+
 func (ue *AmfUe) DetachRanUe(anType models.AccessType) {
 	ue.Mutex.Lock()
-	defer ue.Mutex.Unlock()
 	delete(ue.RanUe, anType)
+	ue.Mutex.Unlock()
+	UpdateActiveSubscribersMetric()
 }
 
 func (ue *AmfUe) AttachRanUe(ranUe *RanUe) {

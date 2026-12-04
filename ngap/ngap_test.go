@@ -21,6 +21,10 @@ func init() {
 	if err := factory.InitConfigFactory(testAmfConfig); err != nil {
 		logger.NgapLog.Fatalln("failed to initialize Factory Config")
 	}
+	factory.AmfConfig.Rcvd = true
+	if err := metrics.InitialiseKafkaStream(factory.AmfConfig.Configuration); err != nil {
+		logger.NgapLog.Fatalln("failed to initialize Kafka Stream")
+	}
 
 	util.InitAmfContext(context.AMF_Self())
 }
