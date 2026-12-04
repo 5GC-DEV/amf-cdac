@@ -141,6 +141,11 @@ func initAmfStats() *AmfStats {
 			Help:    "Time spent blocked in SCTPRead",
 			Buckets: prometheus.DefBuckets,
 		}),
+
+		nfStatus: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "nf_status",
+			Help: "NF status up/down",
+		}, []string{"Nfname", "nfType"}),
 	}
 }
 
@@ -199,6 +204,9 @@ func (ps *AmfStats) register() error {
 		return err
 	}
 	if err := prometheus.Register(ps.sctpReadDuration); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.nfStatus); err != nil {
 		return err
 	}
 	return nil
