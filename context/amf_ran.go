@@ -17,7 +17,6 @@ import (
 	"github.com/5GC-DEV/ngap-cdac/ngapType"
 	"github.com/5GC-DEV/openapi-cdac/models"
 	mi "github.com/5GC-DEV/util-cdac/metricinfo"
-	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/metrics"
 	"github.com/omec-project/amf/protos/sdcoreAmfServer"
@@ -69,19 +68,7 @@ func NewSupportedTAIList() []SupportedTAI {
 
 func (ran *AmfRan) Remove() {
 	// send nf(gnb) status notification
-	gnbStatus := mi.MetricEvent{
-		EventType: mi.CNfStatusEvt,
-		NfStatusData: mi.CNfStatus{
-			NfType:   mi.NfTypeGnb,
-			NfStatus: mi.NfStatusDisconnected, NfName: ran.GnbId,
-		},
-	}
-	if *factory.AmfConfig.Configuration.KafkaInfo.EnableKafka {
-		if err := metrics.StatWriter.PublishNfStatusEvent(gnbStatus); err != nil {
-			ran.Log.Errorf("could not publish NfStatusEvent: %v", err)
-		}
-	}
-
+	metrics.SetNfStatus(ran.GnbId, string(mi.NfTypeGnb), false)
 	ran.SetRanStats(RanDisconnected)
 	ran.Log.Infof("remove RAN Context[ID: %+v]", ran.RanID())
 	metrics.IncrementGnbDisconnStats(ran.Name, ran.GnbIp, "success")

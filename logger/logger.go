@@ -33,7 +33,6 @@ var (
 	EeLog       *zap.SugaredLogger
 	GinLog      *zap.SugaredLogger
 	GrpcLog     *zap.SugaredLogger
-	KafkaLog    *zap.SugaredLogger
 	atomicLevel zap.AtomicLevel
 )
 
@@ -91,7 +90,6 @@ func init() {
 	EeLog = log.Sugar().With("component", "AMF", "category", "EventExposure")
 	GinLog = log.Sugar().With("component", "AMF", "category", "GIN")
 	GrpcLog = log.Sugar().With("component", "AMF", "category", "GRPC")
-	KafkaLog = log.Sugar().With("component", "AMF", "category", "Kafka")
 }
 
 func GetLogger() *zap.Logger {

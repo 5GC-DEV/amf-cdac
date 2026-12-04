@@ -13,6 +13,7 @@ package metrics
 
 import (
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/omec-project/amf/logger"
@@ -40,6 +41,9 @@ type AmfStats struct {
 	AuthRequestTotal      *prometheus.CounterVec
 	handleMessageDuration prometheus.Histogram
 	sctpReadDuration      prometheus.Histogram
+	nfStatus              *prometheus.GaugeVec
+	amfSvcStats           *prometheus.CounterVec
+	coreSubscriber        *prometheus.CounterVec
 }
 
 var amfStats *AmfStats
@@ -302,4 +306,38 @@ func ObserveHandleMessageDuration(duration time.Duration) {
 
 func ObserveSCTPReadDuration(duration time.Duration) {
 	amfStats.sctpReadDuration.Observe(duration.Seconds())
+}
+
+func SetNfStatus(name, nfType string, connected bool) {
+	value := 0.0
+	if connected {
+		value = 1
+	}
+	amfStats.nfStatus.WithLabelValues(name, nfType).Set(value)
+}
+
+var liveSubscriberStates = struct {
+	sync.Mutex
+	states map[string]string
+}{states: make(map[string]string)}
+
+func UpdateCoreSubscriber(imsi, ipAddr, state, operation string) {
+	const empty = ""
+	liveSubscriberStates.Lock()
+	defer liveSubscriberStates.Unlock()
+	previous, exists := liveSubscriberStates.states[imsi]
+	if exists {
+		amfStats.coreSubscriber.DeleteLabelValues(imsi, ipAddr, previous, empty, empty, empty, empty)
+	}
+	if operation == "delete" {
+		delete(liveSubscriberStates.states, imsi)
+		return
+	}
+	amfStats.coreSubscriber.WithLabelValues(imsi, ipAddr, state, empty, empty, empty, empty).Inc()
+	liveSubscriberStates.states[imsi] = state
+}
+
+// IncrementAmfSvcStats increments AMF service message counters.
+func IncrementAmfSvcStats(amfID, messageType string) {
+	amfStats.amfSvcStats.WithLabelValues(amfID, messageType).Inc()
 }
