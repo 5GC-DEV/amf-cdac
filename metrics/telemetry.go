@@ -151,6 +151,11 @@ func initAmfStats() *AmfStats {
 			Name: "core_subscriber",
 			Help: "Core subscriber information",
 		}, []string{"imsi", "ip_addr", "state", "smf_ip", "dnn", "slice", "upf"}),
+
+		amfSvcStats: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "amf_svc_stats",
+			Help: "AMF service stats",
+		}, []string{"amfid", "msgtype"}),
 	}
 }
 
@@ -215,6 +220,9 @@ func (ps *AmfStats) register() error {
 		return err
 	}
 	if err := prometheus.Register(ps.coreSubscriber); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.amfSvcStats); err != nil {
 		return err
 	}
 	return nil
