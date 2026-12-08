@@ -368,10 +368,6 @@ func (amf *AMF) Start() {
 
 	go metrics.InitMetrics()
 
-	if err = metrics.InitialiseKafkaStream(factory.AmfConfig.Configuration); err != nil {
-		logger.InitLog.Errorf("initialise kafka stream failed, %v ", err.Error())
-	}
-
 	self := context.AMF_Self()
 	util.InitAmfContext(self)
 	if self.EnableDbStore {

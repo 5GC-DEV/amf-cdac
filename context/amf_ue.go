@@ -27,9 +27,7 @@ import (
 	"github.com/5GC-DEV/openapi-cdac/models"
 	"github.com/5GC-DEV/util-cdac/fsm"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
-	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/5GC-DEV/util-cdac/ueauth"
-	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/metrics"
 	"github.com/omec-project/amf/protos/sdcoreAmfServer"
@@ -1100,52 +1098,21 @@ func (ue *AmfUe) NewEventChannel() (tx *EventChannel) {
 	return tx
 }
 
-func getPublishUeCtxtInfoOp(state fsm.StateType) mi.SubscriberOp {
+func getPublishUeCtxtInfoOp(state fsm.StateType) string {
 	switch state {
-	case Deregistered:
-		return mi.SubsOpDel
-	case DeregistrationInitiated:
-		return mi.SubsOpDel
+	case Deregistered, DeregistrationInitiated:
+		return "delete"
 	case Authentication:
-		return mi.SubsOpAdd
-	case SecurityMode:
-		return mi.SubsOpMod
-	case ContextSetup:
-		return mi.SubsOpMod
-	case Registered:
-		return mi.SubsOpMod
+		return "add"
 	default:
-		return mi.SubsOpMod
+		return "modify"
 	}
 }
 
-// Collect Ctxt info and publish on Kafka stream
+// PublishUeCtxtInfo updates the Prometheus subscriber metrics for this UE.
 func (ueContext *AmfUe) PublishUeCtxtInfo() {
-	if !*factory.AmfConfig.Configuration.KafkaInfo.EnableKafka {
-		return
-	}
-
-	op := getPublishUeCtxtInfoOp(ueContext.State[models.AccessType__3_GPP_ACCESS].Current())
-	kafkaSmCtxt := mi.CoreSubscriber{}
-
-	// Populate kafka sm ctxt struct
-	kafkaSmCtxt.Imsi = ueContext.Supi
-	kafkaSmCtxt.AmfId = ueContext.ServingAMF.NfId
-	kafkaSmCtxt.Guti = ueContext.Guti
-	kafkaSmCtxt.Tmsi = ueContext.Tmsi
-	kafkaSmCtxt.AmfIp = ueContext.AmfInstanceIp
-	if ueContext.RanUe != nil && ueContext.RanUe[models.AccessType__3_GPP_ACCESS] != nil {
-		kafkaSmCtxt.AmfNgapId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId
-		kafkaSmCtxt.RanNgapId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].RanUeNgapId
-		kafkaSmCtxt.GnbId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].Ran.GnbId
-		kafkaSmCtxt.TacId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].Tai.Tac
-	}
-	kafkaSmCtxt.AmfSubState = string(ueContext.State[models.AccessType__3_GPP_ACCESS].Current())
-	ueState := ueContext.GetCmInfo()
-	kafkaSmCtxt.UeState = string(ueState[0].CmState)
-
-	// Send to stream
-	if err := metrics.GetWriter().PublishUeCtxtEvent(kafkaSmCtxt, op); err != nil {
-		logger.ContextLog.Errorf("Could not publish Ue Context Event: %v", err)
-	}
+	state := ueContext.State[models.AccessType__3_GPP_ACCESS].Current()
+	op := getPublishUeCtxtInfoOp(state)
+	metrics.UpdateCoreSubscriber(ueContext.Supi, "", string(state), op)
+	metrics.IncrementAmfSvcStats(ueContext.ServingAMF.NfId, op)
 }
