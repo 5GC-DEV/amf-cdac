@@ -7,10 +7,13 @@ package producer
 
 import (
 	"net/http"
+	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
@@ -23,13 +26,10 @@ func HandleCreateAMFEventSubscription(request *httpwrapper.Request) *httpwrapper
 	if createdEventSubscription != nil {
 		return httpwrapper.NewResponse(http.StatusCreated, nil, createdEventSubscription)
 	} else if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusInternalServerError,
-			Cause:  "UNSPECIFIED_NF_FAILURE",
-		}
-		return httpwrapper.NewResponse(http.StatusInternalServerError, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "Unspecified NF failure", utils.CauseUnspecifiedNfFailure)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 }
 
@@ -39,91 +39,79 @@ func CreateAMFEventSubscriptionProcedure(createEventSubscription models.AmfCreat
 ) {
 	amfSelf := context.AMF_Self()
 
-	createdEventSubscription := &models.AmfCreatedEventSubscription{}
-	subscription := createEventSubscription.Subscription
+	subscription := createEventSubscription.GetSubscription()
 
-	if subscription == nil {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "SUBSCRIPTION_EMPTY",
-		}
+	if reflect.DeepEqual(subscription, models.AmfEventSubscription{}) {
+		problemDetails := utils.ProblemDetailsWithCause("Subscription empty", http.StatusBadRequest, "Event subscription is empty", utils.CauseSubscriptionEmpty)
 		return nil, problemDetails
 	}
 
-	contextEventSubscription := &context.AMFContextEventSubscription{}
-	contextEventSubscription.EventSubscription = *subscription
+	contextEventSubscription := context.AMFContextEventSubscription{}
+	contextEventSubscription.EventSubscription = subscription
 	var isImmediate bool
 	var immediateFlags []bool
 	var reportlist []models.AmfEventReport
 
 	id, err := amfSelf.EventSubscriptionIDGenerator.Allocate()
 	if err != nil {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusInternalServerError,
-			Cause:  "UNSPECIFIED_NF_FAILURE",
-		}
+		problemDetails := utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "Failed to allocate subscription ID", utils.CauseUnspecifiedNfFailure)
 		return nil, problemDetails
 	}
 	newSubscriptionID := strconv.Itoa(int(id))
 
 	// store subscription in context
 	ueEventSubscription := context.AmfUeEventSubscription{}
-	ueEventSubscription.EventSubscription = &contextEventSubscription.EventSubscription
+	// TODO: GA: Review the constructor of NewExtAmfEventSubscription. Is there anything else missing?
+	extAmfEventSubscription := models.NewExtAmfEventSubscription(contextEventSubscription.EventSubscription.GetEventList(), contextEventSubscription.EventSubscription.GetEventNotifyUri(), contextEventSubscription.EventSubscription.GetNotifyCorrelationId(), contextEventSubscription.EventSubscription.GetNfId())
+	ueEventSubscription.EventSubscription = extAmfEventSubscription
 	ueEventSubscription.Timestamp = time.Now().UTC()
 
-	if subscription.Options != nil && subscription.Options.Trigger == models.AmfEventTrigger_CONTINUOUS {
-		ueEventSubscription.RemainReports = new(int32)
-		*ueEventSubscription.RemainReports = subscription.Options.MaxReports
+	if subscription.Options != nil && subscription.Options.Trigger == models.AMFEVENTTRIGGER_CONTINUOUS {
+		ueEventSubscription.RemainReports = subscription.Options.MaxReports
 	}
 
 	if subscription.EventList == nil {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "SUBSCRIPTION_EVENTLIST_EMPTY",
-		}
+		problemDetails := utils.ProblemDetailsWithCause("Event list empty", http.StatusBadRequest, "Event list is empty", utils.CauseSubscriptionEventlistEmpty)
 		return nil, problemDetails
 	}
 
-	for _, events := range *subscription.EventList {
-		immediateFlags = append(immediateFlags, events.ImmediateFlag)
-		if events.ImmediateFlag {
+	for _, events := range subscription.EventList {
+		immediateFlags = append(immediateFlags, events.GetImmediateFlag())
+		if events.GetImmediateFlag() {
 			isImmediate = true
 		}
 	}
 
-	if subscription.AnyUE {
+	if subscription.GetAnyUE() {
 		contextEventSubscription.IsAnyUe = true
 		ueEventSubscription.AnyUe = true
 		amfSelf.UePool.Range(func(key, value interface{}) bool {
 			ue := value.(*context.AmfUe)
-			ue.EventSubscriptionsInfo[newSubscriptionID] = new(context.AmfUeEventSubscription)
-			*ue.EventSubscriptionsInfo[newSubscriptionID] = ueEventSubscription
-			contextEventSubscription.UeSupiList = append(contextEventSubscription.UeSupiList, ue.Supi)
+			ueSubscription := ueEventSubscription
+			ue.SetEventSubscription(newSubscriptionID, &ueSubscription)
+			contextEventSubscription.UeSupiList = append(contextEventSubscription.UeSupiList, ue.GetSupi())
 			return true
 		})
-	} else if subscription.GroupId != "" {
+	} else if subscription.GetGroupId() != "" {
 		contextEventSubscription.IsGroupUe = true
 		ueEventSubscription.AnyUe = true
 		amfSelf.UePool.Range(func(key, value interface{}) bool {
 			ue := value.(*context.AmfUe)
-			if ue.GroupID == subscription.GroupId {
-				ue.EventSubscriptionsInfo[newSubscriptionID] = new(context.AmfUeEventSubscription)
-				*ue.EventSubscriptionsInfo[newSubscriptionID] = ueEventSubscription
-				contextEventSubscription.UeSupiList = append(contextEventSubscription.UeSupiList, ue.Supi)
+			if ue.GroupID == subscription.GetGroupId() {
+				ueSubscription := ueEventSubscription
+				ue.SetEventSubscription(newSubscriptionID, &ueSubscription)
+				contextEventSubscription.UeSupiList = append(contextEventSubscription.UeSupiList, ue.GetSupi())
 			}
 			return true
 		})
 	} else {
-		if ue, ok := amfSelf.AmfUeFindBySupi(subscription.Supi); !ok {
-			problemDetails := &models.ProblemDetails{
-				Status: http.StatusForbidden,
-				Cause:  "UE_NOT_SERVED_BY_AMF",
-			}
+		if ue, ok := amfSelf.AmfUeFindBySupi(subscription.GetSupi()); !ok {
+			problemDetails := utils.ProblemDetailsWithCause("UE not served by AMF", http.StatusForbidden, "UE is not served by this AMF", utils.CauseUeNotServedByAmf)
 			return nil, problemDetails
 		} else {
-			ue.EventSubscriptionsInfo[newSubscriptionID] = new(context.AmfUeEventSubscription)
-			*ue.EventSubscriptionsInfo[newSubscriptionID] = ueEventSubscription
-			contextEventSubscription.UeSupiList = append(contextEventSubscription.UeSupiList, ue.Supi)
+			ueSubscription := ueEventSubscription
+			ue.SetEventSubscription(newSubscriptionID, &ueSubscription)
+			contextEventSubscription.UeSupiList = append(contextEventSubscription.UeSupiList, ue.GetSupi())
 		}
 	}
 
@@ -131,15 +119,13 @@ func CreateAMFEventSubscriptionProcedure(createEventSubscription models.AmfCreat
 	if subscription.Options != nil {
 		contextEventSubscription.Expiry = subscription.Options.Expiry
 	}
-	amfSelf.NewEventSubscription(newSubscriptionID, contextEventSubscription)
+	amfSelf.NewEventSubscription(newSubscriptionID, &contextEventSubscription)
 
 	// build response
-
-	createdEventSubscription.Subscription = subscription
-	createdEventSubscription.SubscriptionId = newSubscriptionID
+	createdEventSubscription := models.NewAmfCreatedEventSubscription(subscription, newSubscriptionID)
 
 	// for immediate use
-	if subscription.AnyUE {
+	if subscription.GetAnyUE() {
 		amfSelf.UePool.Range(func(key, value interface{}) bool {
 			ue := value.(*context.AmfUe)
 			if isImmediate {
@@ -147,7 +133,7 @@ func CreateAMFEventSubscriptionProcedure(createEventSubscription models.AmfCreat
 			}
 			for i, flag := range immediateFlags {
 				if flag {
-					report, ok := NewAmfEventReport(ue, (*subscription.EventList)[i].Type, newSubscriptionID)
+					report, ok := NewAmfEventReport(ue, subscription.EventList[i].Type, newSubscriptionID)
 					if ok {
 						reportlist = append(reportlist, report)
 					}
@@ -155,20 +141,20 @@ func CreateAMFEventSubscriptionProcedure(createEventSubscription models.AmfCreat
 			}
 			// delete subscription
 			if reportlistLen := len(reportlist); reportlistLen > 0 && (!reportlist[reportlistLen-1].State.Active) {
-				delete(ue.EventSubscriptionsInfo, newSubscriptionID)
+				ue.DeleteEventSubscription(newSubscriptionID)
 			}
 			return true
 		})
-	} else if subscription.GroupId != "" {
+	} else if subscription.GetGroupId() != "" {
 		amfSelf.UePool.Range(func(key, value interface{}) bool {
 			ue := value.(*context.AmfUe)
 			if isImmediate {
 				subReports(ue, newSubscriptionID)
 			}
-			if ue.GroupID == subscription.GroupId {
+			if ue.GroupID == subscription.GetGroupId() {
 				for i, flag := range immediateFlags {
 					if flag {
-						report, ok := NewAmfEventReport(ue, (*subscription.EventList)[i].Type, newSubscriptionID)
+						report, ok := NewAmfEventReport(ue, subscription.EventList[i].Type, newSubscriptionID)
 						if ok {
 							reportlist = append(reportlist, report)
 						}
@@ -176,19 +162,19 @@ func CreateAMFEventSubscriptionProcedure(createEventSubscription models.AmfCreat
 				}
 				// delete subscription
 				if reportlistLen := len(reportlist); reportlistLen > 0 && (!reportlist[reportlistLen-1].State.Active) {
-					delete(ue.EventSubscriptionsInfo, newSubscriptionID)
+					ue.DeleteEventSubscription(newSubscriptionID)
 				}
 			}
 			return true
 		})
 	} else {
-		ue, _ := amfSelf.AmfUeFindBySupi(subscription.Supi)
+		ue, _ := amfSelf.AmfUeFindBySupi(subscription.GetSupi())
 		if isImmediate {
 			subReports(ue, newSubscriptionID)
 		}
 		for i, flag := range immediateFlags {
 			if flag {
-				report, ok := NewAmfEventReport(ue, (*subscription.EventList)[i].Type, newSubscriptionID)
+				report, ok := NewAmfEventReport(ue, subscription.EventList[i].Type, newSubscriptionID)
 				if ok {
 					reportlist = append(reportlist, report)
 				}
@@ -196,7 +182,7 @@ func CreateAMFEventSubscriptionProcedure(createEventSubscription models.AmfCreat
 		}
 		// delete subscription
 		if reportlistLen := len(reportlist); reportlistLen > 0 && (!reportlist[reportlistLen-1].State.Active) {
-			delete(ue.EventSubscriptionsInfo, newSubscriptionID)
+			ue.DeleteEventSubscription(newSubscriptionID)
 		}
 	}
 	if len(reportlist) > 0 {
@@ -217,7 +203,7 @@ func HandleDeleteAMFEventSubscription(request *httpwrapper.Request) *httpwrapper
 
 	problemDetails := DeleteAMFEventSubscriptionProcedure(subscriptionID)
 	if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusOK, nil, nil)
 	}
@@ -228,16 +214,13 @@ func DeleteAMFEventSubscriptionProcedure(subscriptionID string) *models.ProblemD
 
 	subscription, ok := amfSelf.FindEventSubscription(subscriptionID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "SUBSCRIPTION_NOT_FOUND",
-		}
+		problemDetails := utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "Event subscription not found", utils.CauseSubscriptionNotFound)
 		return problemDetails
 	}
 
 	for _, supi := range subscription.UeSupiList {
 		if ue, ok := amfSelf.AmfUeFindBySupi(supi); ok {
-			delete(ue.EventSubscriptionsInfo, subscriptionID)
+			ue.DeleteEventSubscription(subscriptionID)
 		}
 	}
 	amfSelf.DeleteEventSubscription(subscriptionID)
@@ -255,13 +238,10 @@ func HandleModifyAMFEventSubscription(request *httpwrapper.Request) *httpwrapper
 	if updatedEventSubscription != nil {
 		return httpwrapper.NewResponse(http.StatusOK, nil, updatedEventSubscription)
 	} else if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusInternalServerError,
-			Cause:  "UNSPECIFIED_NF_FAILURE",
-		}
-		return httpwrapper.NewResponse(http.StatusInternalServerError, nil, problemDetails)
+		problemDetails = utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "Unspecified NF failure", utils.CauseUnspecifiedNfFailure)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 }
 
@@ -274,56 +254,81 @@ func ModifyAMFEventSubscriptionProcedure(
 
 	contextSubscription, ok := amfSelf.FindEventSubscription(subscriptionID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "SUBSCRIPTION_NOT_FOUND",
-		}
+		problemDetails := utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "Event subscription not found", utils.CauseSubscriptionNotFound)
 		return nil, problemDetails
 	}
 
-	if modifySubscriptionRequest.OptionItem != nil {
-		contextSubscription.Expiry = modifySubscriptionRequest.OptionItem.Value
-	} else if modifySubscriptionRequest.SubscriptionItemInner != nil {
+	if modifySubscriptionRequest.ArrayOfAmfUpdateEventOptionItem != nil {
+		expiry0 := (*modifySubscriptionRequest.ArrayOfAmfUpdateEventOptionItem)[0].GetValue()
+		contextSubscription.Expiry = &expiry0
+	} else if modifySubscriptionRequest.ArrayOfAmfUpdateEventSubscriptionItem != nil {
 		subscription := &contextSubscription.EventSubscription
 		if !contextSubscription.IsAnyUe && !contextSubscription.IsGroupUe {
-			if _, ok := amfSelf.AmfUeFindBySupi(subscription.Supi); !ok {
-				problemDetails := &models.ProblemDetails{
-					Status: http.StatusForbidden,
-					Cause:  "UE_NOT_SERVED_BY_AMF",
-				}
+			if _, ok := amfSelf.AmfUeFindBySupi(subscription.GetSupi()); !ok {
+				problemDetails := utils.ProblemDetailsWithCause("UE not served by AMF", http.StatusForbidden, "UE is not served by this AMF", utils.CauseUeNotServedByAmf)
 				return nil, problemDetails
 			}
 		}
-		op := modifySubscriptionRequest.SubscriptionItemInner.Op
-		index, err := strconv.Atoi(modifySubscriptionRequest.SubscriptionItemInner.Path[11:])
-		if err != nil {
-			problemDetails := &models.ProblemDetails{
-				Status: http.StatusInternalServerError,
-				Cause:  "UNSPECIFIED_NF_FAILURE",
-			}
+		arrayOfAmfUpdateEventSubscriptionItem := (*modifySubscriptionRequest.ArrayOfAmfUpdateEventSubscriptionItem)[0]
+		op := arrayOfAmfUpdateEventSubscriptionItem.GetOp()
+		const pathPrefix = "/eventList/"
+		path := arrayOfAmfUpdateEventSubscriptionItem.GetPath()
+		if !strings.HasPrefix(path, pathPrefix) || len(path) <= len(pathPrefix) {
+			problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Invalid subscription patch path")
 			return nil, problemDetails
 		}
-		lists := (*subscription.EventList)
-		eventlistLen := len(*subscription.EventList)
+		lists := subscription.GetEventList()
+		eventlistLen := len(lists)
+
+		indexStr := path[len(pathPrefix):]
+		var index int
+		if indexStr == "-" {
+			// RFC 6902: "-" refers to the (nonexistent) member after the last array element and is only valid for "add"
+			if op != "add" {
+				problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Invalid subscription patch path index")
+				return nil, problemDetails
+			}
+			index = eventlistLen
+		} else {
+			var err error
+			index, err = strconv.Atoi(indexStr)
+			if err != nil || index < 0 {
+				problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Invalid subscription patch path index")
+				return nil, problemDetails
+			}
+		}
 		switch op {
 		case "replace":
-			event := *modifySubscriptionRequest.SubscriptionItemInner.Value
-			if index < eventlistLen {
-				(*subscription.EventList)[index] = event
+			if index >= eventlistLen {
+				problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Invalid subscription patch path index")
+				return nil, problemDetails
 			}
+			lists[index] = arrayOfAmfUpdateEventSubscriptionItem.GetValue()
+			subscription.SetEventList(lists)
 		case "remove":
-			if index < eventlistLen {
-				*subscription.EventList = append(lists[:index], lists[index+1:]...)
+			if index >= eventlistLen {
+				problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Invalid subscription patch path index")
+				return nil, problemDetails
 			}
+			subscription.SetEventList(append(lists[:index], lists[index+1:]...))
 		case "add":
-			event := *modifySubscriptionRequest.SubscriptionItemInner.Value
-			*subscription.EventList = append(lists, event)
+			// index == eventlistLen appends to the end of the array; RFC 6902 also allows the "-" path segment for this
+			if index > eventlistLen {
+				problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Invalid subscription patch path index")
+				return nil, problemDetails
+			}
+			updatedList := make([]models.AmfEvent, 0, eventlistLen+1)
+			updatedList = append(updatedList, lists[:index]...)
+			updatedList = append(updatedList, arrayOfAmfUpdateEventSubscriptionItem.GetValue())
+			updatedList = append(updatedList, lists[index:]...)
+			subscription.SetEventList(updatedList)
+		default:
+			problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("Unsupported subscription patch operation")
+			return nil, problemDetails
 		}
 	}
 
-	updatedEventSubscription := &models.AmfUpdatedEventSubscription{
-		Subscription: &contextSubscription.EventSubscription,
-	}
+	updatedEventSubscription := models.NewAmfUpdatedEventSubscription(contextSubscription.EventSubscription)
 	return updatedEventSubscription, nil
 }
 
@@ -335,7 +340,7 @@ func subReports(ue *context.AmfUe, subscriptionId string) {
 	*remainReport--
 }
 
-// DO NOT handle AmfEventType_PRESENCE_IN_AOI_REPORT and AmfEventType_UES_IN_AREA_REPORT(about area)
+// DO NOT handle AMFEVENTTYPE_PRESENCE_IN_AOI_REPORT and AMFEVENTTYPE_UES_IN_AREA_REPORT(about area)
 func NewAmfEventReport(ue *context.AmfUe, Type models.AmfEventType, subscriptionId string) (
 	report models.AmfEventReport, ok bool,
 ) {
@@ -344,75 +349,79 @@ func NewAmfEventReport(ue *context.AmfUe, Type models.AmfEventType, subscription
 		return report, ok
 	}
 
-	report.AnyUe = ueSubscription.AnyUe
-	report.Supi = ue.Supi
-	report.Type = Type
-	report.TimeStamp = &ueSubscription.Timestamp
-	report.State = new(models.AmfEventState)
+	report.SetAnyUe(ueSubscription.AnyUe)
+	report.SetSupi(ue.GetSupi())
+	report.SetType(Type)
+	report.SetTimeStamp(ueSubscription.Timestamp)
+	report.SetState(models.AmfEventState{})
 	mode := ueSubscription.EventSubscription.Options
 	if mode == nil {
-		report.State.Active = true
-	} else if mode.Trigger == models.AmfEventTrigger_ONE_TIME {
-		report.State.Active = false
-	} else if *ueSubscription.RemainReports <= 0 {
-		report.State.Active = false
+		report.State.SetActive(true)
+	} else if mode.GetTrigger() == models.AMFEVENTTRIGGER_ONE_TIME {
+		report.State.SetActive(false)
+	} else if ueSubscription.RemainReports != nil && *ueSubscription.RemainReports <= 0 {
+		report.State.SetActive(false)
 	} else {
-		report.State.Active = getDuration(mode.Expiry, &report.State.RemainDuration)
-		if report.State.Active {
-			report.State.RemainReports = *ueSubscription.RemainReports
+		expiry, remainDuration := getDuration(mode.Expiry)
+		report.State.SetActive(expiry)
+		if remainDuration != nil {
+			report.State.SetRemainDuration(*remainDuration)
+		}
+		if expiry && ueSubscription.RemainReports != nil {
+			report.State.SetRemainReports(*ueSubscription.RemainReports)
 		}
 	}
 
 	switch Type {
-	case models.AmfEventType_LOCATION_REPORT:
-		report.Location = &ue.Location
-	// case models.AmfEventType_PRESENCE_IN_AOI_REPORT:
+	case models.AMFEVENTTYPE_LOCATION_REPORT:
+		report.SetLocation(ue.Location)
+	// case models.AMFEVENTTYPE_PRESENCE_IN_AOI_REPORT:
 	// report.AreaList = (*subscription.EventList)[eventIndex].AreaList
-	case models.AmfEventType_TIMEZONE_REPORT:
-		report.Timezone = ue.TimeZone
-	case models.AmfEventType_ACCESS_TYPE_REPORT:
+	case models.AMFEVENTTYPE_TIMEZONE_REPORT:
+		report.SetTimezone(ue.TimeZone)
+	case models.AMFEVENTTYPE_ACCESS_TYPE_REPORT:
 		for accessType, state := range ue.State {
 			if state.Is(context.Registered) {
 				report.AccessTypeList = append(report.AccessTypeList, accessType)
 			}
 		}
-	case models.AmfEventType_REGISTRATION_STATE_REPORT:
+	case models.AMFEVENTTYPE_REGISTRATION_STATE_REPORT:
 		var rmInfos []models.RmInfo
 		for accessType, state := range ue.State {
 			rmInfo := models.RmInfo{
-				RmState:    models.RmState_DEREGISTERED,
+				RmState:    models.RMSTATE_DEREGISTERED,
 				AccessType: accessType,
 			}
 			if state.Is(context.Registered) {
-				rmInfo.RmState = models.RmState_REGISTERED
+				rmInfo.RmState = models.RMSTATE_REGISTERED
 			}
 			rmInfos = append(rmInfos, rmInfo)
 		}
-		report.RmInfoList = rmInfos
-	case models.AmfEventType_CONNECTIVITY_STATE_REPORT:
-		report.CmInfoList = ue.GetCmInfo()
-	case models.AmfEventType_REACHABILITY_REPORT:
-		report.Reachability = ue.Reachability
-	case models.AmfEventType_SUBSCRIBED_DATA_REPORT:
-		report.SubscribedData = &ue.SubscribedData
-	case models.AmfEventType_COMMUNICATION_FAILURE_REPORT:
+		report.SetRmInfoList(rmInfos)
+	case models.AMFEVENTTYPE_CONNECTIVITY_STATE_REPORT:
+		report.SetCmInfoList(ue.GetCmInfo())
+	case models.AMFEVENTTYPE_REACHABILITY_REPORT:
+		report.SetReachability(ue.Reachability)
+	// TODO: GA: Need to check the content of SubscribedData
+	// case models.AMFEVENTTYPE_SUBSCRIBED_DATA_REPORT:
+	// 	report.SubscribedData = &ue.SubscribedData
+	case models.AMFEVENTTYPE_COMMUNICATION_FAILURE_REPORT:
 		// TODO : report.CommFailure
-	case models.AmfEventType_SUBSCRIPTION_ID_CHANGE:
-		report.SubscriptionId = subscriptionId
-	case models.AmfEventType_SUBSCRIPTION_ID_ADDITION:
-		report.SubscriptionId = subscriptionId
+	case models.AMFEVENTTYPE_SUBSCRIPTION_ID_CHANGE:
+		report.SetSubscriptionId(subscriptionId)
+	case models.AMFEVENTTYPE_SUBSCRIPTION_ID_ADDITION:
+		report.SetSubscriptionId(subscriptionId)
 	}
 	return report, ok
 }
 
-func getDuration(expiry *time.Time, remainDuration *int32) bool {
-	if expiry != nil {
-		if time.Now().After(*expiry) {
-			return false
-		} else {
-			duration := time.Until(*expiry)
-			*remainDuration = int32(duration.Seconds())
-		}
+func getDuration(expiry *time.Time) (active bool, remainDuration *int32) {
+	if expiry == nil {
+		return true, nil
 	}
-	return true
+	if time.Now().After(*expiry) {
+		return false, nil
+	}
+	seconds := int32(time.Until(*expiry).Seconds())
+	return true, &seconds
 }

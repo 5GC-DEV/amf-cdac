@@ -8,36 +8,38 @@ package util
 import (
 	"fmt"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
-func SearchNFServiceUri(nfProfile models.NfProfile, serviceName models.ServiceName,
-	nfServiceStatus models.NfServiceStatus,
+func SearchNFServiceUri(nfProfile models.NFProfileDiscovery, serviceName models.ServiceName,
+	nfServiceStatus models.NFServiceStatus,
 ) (nfUri string) {
-	if nfProfile.NfServices != nil {
-		for _, service := range *nfProfile.NfServices {
-			if service.ServiceName == serviceName && service.NfServiceStatus == nfServiceStatus {
-				if nfProfile.Fqdn != "" {
-					nfUri = nfProfile.Fqdn
-				} else if service.Fqdn != "" {
-					nfUri = service.Fqdn
-				} else if service.ApiPrefix != "" {
-					nfUri = service.ApiPrefix
-				} else if service.IpEndPoints != nil {
-					point := (*service.IpEndPoints)[0]
-					if point.Ipv4Address != "" {
-						nfUri = getSbiUri(service.Scheme, point.Ipv4Address, point.Port)
-					} else if len(nfProfile.Ipv4Addresses) != 0 {
-						nfUri = getSbiUri(service.Scheme, nfProfile.Ipv4Addresses[0], point.Port)
-					}
+	for _, service := range nfProfile.GetNfServices() {
+		if service.GetServiceName() == serviceName && service.GetNfServiceStatus() == nfServiceStatus {
+			port := int32(0)
+			if len(service.GetIpEndPoints()) > 0 {
+				port = service.GetIpEndPoints()[0].GetPort()
+			}
+			if nfProfile.GetFqdn() != "" {
+				nfUri = getSbiUri(service.GetScheme(), nfProfile.GetFqdn(), port)
+			} else if service.GetFqdn() != "" {
+				nfUri = getSbiUri(service.GetScheme(), service.GetFqdn(), port)
+			} else if service.GetApiPrefix() != "" {
+				nfUri = service.GetApiPrefix()
+			} else if len(service.GetIpEndPoints()) > 0 {
+				point := service.GetIpEndPoints()[0]
+				if point.GetIpv4Address() != "" {
+					nfUri = getSbiUri(service.GetScheme(), point.GetIpv4Address(), point.GetPort())
+				} else if len(nfProfile.GetIpv4Addresses()) != 0 {
+					nfUri = getSbiUri(service.GetScheme(), nfProfile.GetIpv4Addresses()[0], point.GetPort())
 				}
 			}
-			if nfUri != "" {
-				break
-			}
+		}
+		if nfUri != "" {
+			break
 		}
 	}
-	return
+	return nfUri
 }
 
 func getSbiUri(scheme models.UriScheme, ipv4Address string, port int32) (uri string) {
@@ -45,10 +47,13 @@ func getSbiUri(scheme models.UriScheme, ipv4Address string, port int32) (uri str
 		uri = fmt.Sprintf("%s://%s:%d", scheme, ipv4Address, port)
 	} else {
 		switch scheme {
-		case models.UriScheme_HTTP:
+		case models.URISCHEME_HTTP:
 			uri = fmt.Sprintf("%s://%s:80", scheme, ipv4Address)
-		case models.UriScheme_HTTPS:
+		case models.URISCHEME_HTTPS:
 			uri = fmt.Sprintf("%s://%s:443", scheme, ipv4Address)
+		default:
+			// Handle unexpected scheme, default to http
+			uri = fmt.Sprintf("%s://%s:80", models.URISCHEME_HTTP, ipv4Address)
 		}
 	}
 	return

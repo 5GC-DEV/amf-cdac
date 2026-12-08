@@ -7,17 +7,17 @@
 package context
 
 import (
-	"github.com/omec-project/amf/logger"
+	"context"
 )
 
 type EventChannel struct {
-	Message       chan interface{}
+	Message       chan any
 	Event         chan string
 	AmfUe         *AmfUe
 	NasHandler    func(*AmfUe, NasMsg)
 	NgapHandler   func(*AmfUe, NgapMsg)
-	SbiHandler    func(s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{})
-	ConfigHandler func(s1, s2, s3 string, msg interface{})
+	SbiHandler    func(ctx context.Context, s1, s2 string, msg any) (any, string, any, any)
+	ConfigHandler func(ctx context.Context, s1, s2, s3 string, msg any)
 }
 
 func (tx *EventChannel) UpdateNgapHandler(handler func(*AmfUe, NgapMsg)) {
@@ -30,22 +30,17 @@ func (tx *EventChannel) UpdateNasHandler(handler func(*AmfUe, NasMsg)) {
 	tx.NasHandler = handler
 }
 
-func (tx *EventChannel) UpdateSbiHandler(handler func(s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{})) {
-	if tx.AmfUe == nil {
-		logger.ContextLog.Error("eventchannel is nil while updating Sbi handler")
-		return
-	} else {
-		tx.AmfUe.TxLog.Infof("updated sbihandler")
-		tx.SbiHandler = handler
-	}
+func (tx *EventChannel) UpdateSbiHandler(handler func(ctx context.Context, s1, s2 string, msg any) (any, string, any, any)) {
+	tx.AmfUe.TxLog.Infof("updated sbihandler")
+	tx.SbiHandler = handler
 }
 
-func (tx *EventChannel) UpdateConfigHandler(handler func(s1, s2, s3 string, msg interface{})) {
+func (tx *EventChannel) UpdateConfigHandler(handler func(ctx context.Context, s1, s2, s3 string, msg any)) {
 	tx.AmfUe.TxLog.Infof("updated confighandler")
 	tx.ConfigHandler = handler
 }
 
-func (tx *EventChannel) Start() {
+func (tx *EventChannel) Start(ctx context.Context) {
 	for {
 		select {
 		case msg := <-tx.Message:
@@ -55,7 +50,7 @@ func (tx *EventChannel) Start() {
 			case NgapMsg:
 				tx.NgapHandler(tx.AmfUe, msg)
 			case SbiMsg:
-				p_1, p_2, p_3, p_4 := tx.SbiHandler(msg.UeContextId, msg.ReqUri, msg.Msg)
+				p_1, p_2, p_3, p_4 := tx.SbiHandler(ctx, msg.UeContextId, msg.ReqUri, msg.Msg)
 				res := SbiResponseMsg{
 					RespData:       p_1,
 					LocationHeader: p_2,
@@ -64,7 +59,7 @@ func (tx *EventChannel) Start() {
 				}
 				msg.Result <- res
 			case ConfigMsg:
-				tx.ConfigHandler(msg.Supi, msg.Sst, msg.Sd, msg.Msg)
+				tx.ConfigHandler(ctx, msg.Supi, msg.Sst, msg.Sd, msg.Msg)
 			}
 		case event := <-tx.Event:
 			if event == "quit" {
@@ -75,6 +70,6 @@ func (tx *EventChannel) Start() {
 	}
 }
 
-func (tx *EventChannel) SubmitMessage(msg interface{}) {
+func (tx *EventChannel) SubmitMessage(msg any) {
 	tx.Message <- msg
 }

@@ -9,82 +9,61 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"time"
 
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Namf_Communication"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/Namf_Communication"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	amf_context "github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
+	"go.opentelemetry.io/otel/attribute"
 )
 
-func BuildUeContextCreateData(ue *amf_context.AmfUe, targetRanId models.NgRanTargetId,
-	sourceToTargetData models.N2InfoContent, pduSessionList []models.N2SmInformation,
-	n2NotifyUri string, ngapCause *models.NgApCause,
-) models.UeContextCreateData {
-	var ueContextCreateData models.UeContextCreateData
-
-	ueContext := BuildUeContextModel(ue)
-	ueContextCreateData.UeContext = &ueContext
-	ueContextCreateData.TargetId = &targetRanId
-	ueContextCreateData.SourceToTargetData = &sourceToTargetData
-	ueContextCreateData.PduSessionList = pduSessionList
-	ueContextCreateData.N2NotifyUri = n2NotifyUri
-
-	if ue.UeRadioCapability != "" {
-		ueContextCreateData.UeRadioCapability = &models.N2InfoContent{
-			NgapData: &models.RefToBinaryData{
-				ContentId: ue.UeRadioCapability,
-			},
-		}
-	}
-	ueContextCreateData.NgapCause = ngapCause
-	return ueContextCreateData
-}
+const nfName = "amf"
 
 func BuildUeContextModel(ue *amf_context.AmfUe) (ueContext models.UeContext) {
-	ueContext.Supi = ue.Supi
-	ueContext.SupiUnauthInd = ue.UnauthenticatedSupi
+	ueContext.SetSupi(ue.GetSupi())
+	ueContext.SetSupiUnauthInd(ue.UnauthenticatedSupi)
 
-	if ue.Gpsi != "" {
-		ueContext.GpsiList = append(ueContext.GpsiList, ue.Gpsi)
+	if ue.GetGpsi() != "" {
+		ueContext.GpsiList = append(ueContext.GpsiList, ue.GetGpsi())
 	}
 
-	if ue.Pei != "" {
-		ueContext.Pei = ue.Pei
+	if ue.GetPei() != "" {
+		ueContext.SetPei(ue.GetPei())
 	}
 
 	if ue.UdmGroupId != "" {
-		ueContext.UdmGroupId = ue.UdmGroupId
+		ueContext.SetUdmGroupId(ue.UdmGroupId)
 	}
 
 	if ue.AusfGroupId != "" {
-		ueContext.AusfGroupId = ue.AusfGroupId
+		ueContext.SetAusfGroupId(ue.AusfGroupId)
 	}
 
 	if ue.RoutingIndicator != "" {
-		ueContext.RoutingIndicator = ue.RoutingIndicator
+		ueContext.SetRoutingIndicator(ue.RoutingIndicator)
 	}
 
 	if ue.AccessAndMobilitySubscriptionData != nil {
-		if ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr != nil {
-			ueContext.SubUeAmbr = &models.Ambr{
-				Uplink:   ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Uplink,
-				Downlink: ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Downlink,
-			}
+		if ambr, ok := ue.AccessAndMobilitySubscriptionData.GetSubscribedUeAmbrOk(); ok {
+			ueContext.SetSubUeAmbr(*ambr)
 		}
-		if ue.AccessAndMobilitySubscriptionData.RfspIndex != 0 {
-			ueContext.SubRfsp = ue.AccessAndMobilitySubscriptionData.RfspIndex
+		if ue.AccessAndMobilitySubscriptionData.GetRfspIndex() != 0 {
+			ueContext.SetSubRfsp(ue.AccessAndMobilitySubscriptionData.GetRfspIndex())
 		}
 	}
 
 	if ue.PcfId != "" {
-		ueContext.PcfId = ue.PcfId
+		ueContext.SetPcfId(ue.PcfId)
 	}
 
 	if ue.AmPolicyUri != "" {
-		ueContext.PcfAmPolicyUri = ue.AmPolicyUri
+		ueContext.SetPcfAmPolicyUri(ue.AmPolicyUri)
 	}
 
 	if ue.AmPolicyAssociation != nil {
@@ -100,172 +79,176 @@ func BuildUeContextModel(ue *amf_context.AmfUe) (ueContext models.UeContext) {
 	}
 
 	if ue.TraceData != nil {
-		ueContext.TraceData = ue.TraceData
+		traceData := models.NewNullableTraceData(ue.TraceData)
+		ueContext.TraceData = *traceData
 	}
 	return ueContext
 }
 
-func buildAmPolicyReqTriggers(triggers []models.RequestTrigger) (amPolicyReqTriggers []models.AmPolicyReqTrigger) {
+func buildAmPolicyReqTriggers(triggers []models.RequestTrigger) (amPolicyReqTriggers []models.PolicyReqTrigger) {
 	for _, trigger := range triggers {
 		switch trigger {
-		case models.RequestTrigger_LOC_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_LOCATION_CHANGE)
-		case models.RequestTrigger_PRA_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_PRA_CHANGE)
-		case models.RequestTrigger_SERV_AREA_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_SARI_CHANGE)
-		case models.RequestTrigger_RFSP_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_RFSP_INDEX_CHANGE)
+		case models.REQUESTTRIGGER_LOC_CH:
+			amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_LOCATION_CHANGE)
+		case models.REQUESTTRIGGER_PRA_CH:
+			amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_PRA_CHANGE)
+		// case models.REQUESTTRIGGER_SERV_AREA_CH:
+		// 	amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_SARI_CHANGE)
+		// case models.REQUESTTRIGGER_RFSP_CH:
+		// 	amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_RFSP_INDEX_CHANGE)
+		// TODO: GA: Review the above two policies that were removed in Rel-18
+		default:
+			logger.ConsumerLog.Errorf("ignoring unknown policy trigger: %v", trigger)
+			continue
 		}
 	}
 	return
-}
-
-func CreateUEContextRequest(ue *amf_context.AmfUe, ueContextCreateData models.UeContextCreateData) (
-	ueContextCreatedData *models.UeContextCreatedData, problemDetails *models.ProblemDetails, err error,
-) {
-	configuration := Namf_Communication.NewConfiguration()
-	configuration.SetBasePath(ue.TargetAmfUri)
-	client := Namf_Communication.NewAPIClient(configuration)
-
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
-	defer cancel()
-
-	req := models.CreateUeContextRequest{
-		JsonData: &ueContextCreateData,
-	}
-	res, httpResp, localErr := client.IndividualUeContextDocumentApi.CreateUEContext(ctx, ue.Guti, req)
-	if localErr == nil {
-		ueContextCreatedData = res.JsonData
-		logger.ConsumerLog.Debugf("UeContextCreatedData: %+v", *ueContextCreatedData)
-	} else if httpResp != nil {
-		if httpResp.Status != localErr.Error() {
-			err = localErr
-			return
-		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
-	} else {
-		err = openapi.ReportError("%s: server no response", ue.TargetAmfUri)
-	}
-	return
-}
-
-func ReleaseUEContextRequest(ue *amf_context.AmfUe, ngapCause models.NgApCause) (
-	problemDetails *models.ProblemDetails, err error,
-) {
-	configuration := Namf_Communication.NewConfiguration()
-	configuration.SetBasePath(ue.TargetAmfUri)
-	client := Namf_Communication.NewAPIClient(configuration)
-
-	var ueContextId string
-	if ue.Supi != "" {
-		ueContextId = ue.Supi
-	} else {
-		ueContextId = ue.Pei
-	}
-
-	ueContextRelease := models.UeContextRelease{
-		NgapCause: &ngapCause,
-	}
-	if ue.RegistrationType5GS == nasMessage.RegistrationType5GSEmergencyRegistration && ue.UnauthenticatedSupi {
-		ueContextRelease.Supi = ue.Supi
-		ueContextRelease.UnauthenticatedSupi = true
-	}
-
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
-	defer cancel()
-
-	httpResp, localErr := client.IndividualUeContextDocumentApi.ReleaseUEContext(
-		ctx, ueContextId, ueContextRelease)
-	if localErr == nil {
-		return problemDetails, err
-	} else if httpResp != nil {
-		if httpResp.Status != localErr.Error() {
-			err = localErr
-			return problemDetails, err
-		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
-	} else {
-		err = openapi.ReportError("%s: server no response", ue.TargetAmfUri)
-	}
-	return problemDetails, err
 }
 
 func UEContextTransferRequest(
-	ue *amf_context.AmfUe, accessType models.AccessType, transferReason models.TransferReason) (
+	ctx context.Context, ue *amf_context.AmfUe, accessType models.AccessType, transferReason models.TransferReason) (
 	ueContextTransferRspData *models.UeContextTransferRspData, problemDetails *models.ProblemDetails, err error,
 ) {
-	configuration := Namf_Communication.NewConfiguration()
-	configuration.SetBasePath(ue.TargetAmfUri)
-	client := Namf_Communication.NewAPIClient(configuration)
+	ctx, span := tracer.Start(ctx, "HTTP POST amf/ue-contexts/{ueContextId}/transfer")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "POST"),
+		attribute.String("nf.target", nfName),
+		attribute.String("net.peer.name", ue.TargetAmfUri),
+		attribute.String("ue.supi", ue.GetSupi()),
+		attribute.String("ue.plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
 
 	ueContextTransferReqData := models.UeContextTransferReqData{
 		Reason:     transferReason,
 		AccessType: accessType,
 	}
+	var regRequestFile *os.File
 
-	req := models.UeContextTransferRequest{
-		JsonData: &ueContextTransferReqData,
-	}
-	if transferReason == models.TransferReason_INIT_REG || transferReason == models.TransferReason_MOBI_REG {
+	if transferReason == models.TRANSFERREASON_INIT_REG || transferReason == models.TRANSFERREASON_MOBI_REG {
 		var buf bytes.Buffer
 		ue.RegistrationRequest.EncodeRegistrationRequest(&buf)
-		ueContextTransferReqData.RegRequest = &models.N1MessageContainer{
-			N1MessageClass: models.N1MessageClass__5_GMM,
-			N1MessageContent: &models.RefToBinaryData{
-				ContentId: "n1Msg",
-			},
+
+		regRequestFile, err = createBinaryPayloadTempFile(buf.Bytes())
+		if err != nil {
+			return ueContextTransferRspData, problemDetails, err
 		}
-		req.BinaryDataN1Message = buf.Bytes()
+		if regRequestFile != nil {
+			defer os.Remove(regRequestFile.Name())
+			defer regRequestFile.Close()
+		}
+
+		ueContextTransferReqData.RegRequest = models.NewN1MessageContainer(models.N1MESSAGECLASS__5_GMM, models.RefToBinaryData{
+			ContentId: "n1Msg",
+		})
 	}
 
 	// guti format is defined at TS 29.518 Table 6.1.3.2.2-1 5g-guti-[0-9]{5,6}[0-9a-fA-F]{14}
-	ueContextId := fmt.Sprintf("5g-guti-%s", ue.Guti)
+	ueContextId := fmt.Sprintf("5g-guti-%s", ue.GetGuti())
 
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	res, httpResp, localErr := client.IndividualUeContextDocumentApi.UEContextTransfer(ctx, ueContextId, req)
-	if localErr == nil {
-		ueContextTransferRspData = res.JsonData
-		logger.ConsumerLog.Debugf("UeContextTransferRspData: %+v", *ueContextTransferRspData)
-	} else if httpResp != nil {
-		if httpResp.Status != localErr.Error() {
-			err = localErr
+	requestURI := fmt.Sprintf("%s/namf-comm/v1/ue-contexts/%s/transfer",
+		strings.TrimRight(ue.TargetAmfUri, "/"), url.PathEscape(ueContextId))
+	requestBody := &bytes.Buffer{}
+	contentType := "application/json"
+	if regRequestFile != nil {
+		ueContextTransferRequest := models.NewUEContextTransferRequest()
+		ueContextTransferRequest.SetJsonData(ueContextTransferReqData)
+		ueContextTransferRequest.SetBinaryDataN1Message(regRequestFile)
+		contentType, err = openapi.MultipartEncode(ueContextTransferRequest, requestBody)
+	} else {
+		requestBody, err = openapi.SetBody(ueContextTransferReqData, contentType)
+	}
+	if err != nil {
+		return ueContextTransferRspData, problemDetails, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURI, bytes.NewReader(requestBody.Bytes()))
+	if err != nil {
+		return ueContextTransferRspData, problemDetails, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/json, multipart/related, application/problem+json")
+
+	httpResp, localErr := http.DefaultClient.Do(req)
+	if localErr != nil {
+		err = openapi.ReportError("%s: server no response", ue.TargetAmfUri)
+		return ueContextTransferRspData, problemDetails, err
+	}
+	defer httpResp.Body.Close()
+
+	if httpResp.StatusCode < http.StatusMultipleChoices {
+		ueContextTransferResponse := models.NewUEContextTransfer200Response()
+		if err = decodeSuccessResponseBody(httpResp, ueContextTransferResponse); err != nil {
 			return ueContextTransferRspData, problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
-	} else {
-		err = openapi.ReportError("%s: server no response", ue.TargetAmfUri)
+		if ueContextTransferResponse.JsonData != nil {
+			ueContextTransferRspData = ueContextTransferResponse.JsonData
+		}
+		logger.ConsumerLog.Debugf("UeContextTransferRspData: %+v", ueContextTransferRspData)
+		return ueContextTransferRspData, problemDetails, nil
+	}
+
+	problemDetails = models.NewProblemDetails()
+	if err = decodeSuccessResponseBody(httpResp, problemDetails); err != nil {
+		return ueContextTransferRspData, nil, err
 	}
 	return ueContextTransferRspData, problemDetails, err
 }
 
 // This operation is called "RegistrationCompleteNotify" at TS 23.502
-func RegistrationStatusUpdate(ue *amf_context.AmfUe, request models.UeRegStatusUpdateReqData) (
+func RegistrationStatusUpdate(ctx context.Context, ue *amf_context.AmfUe, request models.UeRegStatusUpdateReqData) (
 	regStatusTransferComplete bool, problemDetails *models.ProblemDetails, err error,
 ) {
+	ctx, span := tracer.Start(ctx, "HTTP POST amf/ue-contexts/{ueContextId}/transfer-update")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "POST"),
+		attribute.String("nf.target", nfName),
+		attribute.String("net.peer.name", ue.TargetAmfUri),
+		attribute.String("ue.supi", ue.GetSupi()),
+		attribute.String("ue.plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
 	configuration := Namf_Communication.NewConfiguration()
-	configuration.SetBasePath(ue.TargetAmfUri)
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.TargetAmfUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
 	client := Namf_Communication.NewAPIClient(configuration)
 
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ueContextId := fmt.Sprintf("5g-guti-%s", ue.Guti)
-	res, httpResp, localErr := client.IndividualUeContextDocumentApi.RegistrationStatusUpdate(ctx, ueContextId, request)
+
+	ueContextId := fmt.Sprintf("5g-guti-%s", ue.GetGuti())
+	apiRegistrationStatusUpdateRequest := client.IndividualUeContextDocumentAPI.RegistrationStatusUpdate(ctx, ueContextId)
+	apiRegistrationStatusUpdateRequest = apiRegistrationStatusUpdateRequest.UeRegStatusUpdateReqData(request)
+	res, httpResp, localErr := client.IndividualUeContextDocumentAPI.RegistrationStatusUpdateExecute(apiRegistrationStatusUpdateRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("RegistrationStatusUpdate response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if localErr == nil {
 		regStatusTransferComplete = res.RegStatusTransferComplete
 	} else if httpResp != nil {
 		if httpResp.Status != localErr.Error() {
 			err = localErr
-			return
+			return regStatusTransferComplete, problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](localErr); ok {
+			problemDetails = &problem
+		} else {
+			err = localErr
+		}
 	} else {
 		err = openapi.ReportError("%s: server no response", ue.TargetAmfUri)
 	}
-	return
+	return regStatusTransferComplete, problemDetails, err
 }

@@ -7,15 +7,17 @@
 package producer
 
 import (
+	ctxt "context"
 	"net/http"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 )
 
-func LocationInfoHandler(s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{}) {
+func LocationInfoHandler(ctx ctxt.Context, s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{}) {
 	switch msg := msg.(type) {
 	case models.RequestLocInfo:
 		r1, r2 := ProvideLocationInfoProcedure(msg, s1)
@@ -35,11 +37,8 @@ func HandleProvideLocationInfoRequest(request *httpwrapper.Request) *httpwrapper
 
 	amfSelf := context.AMF_Self()
 	if ue, ok = amfSelf.AmfUeFindByUeContextID(ueContextID); !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+		pd := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(pd.GetStatus()), nil, pd)
 	}
 
 	sbiMsg := context.SbiMsg{
@@ -57,7 +56,12 @@ func HandleProvideLocationInfoRequest(request *httpwrapper.Request) *httpwrapper
 	}
 	// provideLocInfo, problemDetails := ProvideLocationInfoProcedure(requestLocInfo, ueContextID)
 	if msg.ProblemDetails != nil {
-		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).Status), nil, msg.ProblemDetails.(*models.ProblemDetails))
+		problemDetails := msg.ProblemDetails.(*models.ProblemDetails)
+		status := problemDetails.GetStatus()
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		return httpwrapper.NewResponse(int(status), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusOK, nil, provideLocInfo)
 	}
@@ -70,40 +74,32 @@ func ProvideLocationInfoProcedure(requestLocInfo models.RequestLocInfo, ueContex
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return nil, problemDetails
+		return nil, utils.ProblemDetailsContextNotFound("UE context not found")
 	}
 
 	anType := ue.GetAnType()
 	if anType == "" {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return nil, problemDetails
+		return nil, utils.ProblemDetailsContextNotFound("AN type not found")
 	}
 
-	provideLocInfo := new(models.ProvideLocInfo)
+	provideLocInfo := models.NewProvideLocInfo()
 
 	ranUe := ue.RanUe[anType]
-	if requestLocInfo.Req5gsLoc || requestLocInfo.ReqCurrentLoc {
-		provideLocInfo.CurrentLoc = true
-		provideLocInfo.Location = &ue.Location
+	if requestLocInfo.GetReq5gsLoc() || requestLocInfo.GetReqCurrentLoc() {
+		provideLocInfo.SetCurrentLoc(true)
+		provideLocInfo.SetLocation(ue.Location)
 	}
 
-	if requestLocInfo.ReqRatType {
-		provideLocInfo.RatType = ue.RatType
+	if requestLocInfo.GetReqRatType() {
+		provideLocInfo.SetRatType(ue.RatType)
 	}
 
-	if requestLocInfo.ReqTimeZone {
-		provideLocInfo.Timezone = ue.TimeZone
+	if requestLocInfo.GetReqTimeZone() {
+		provideLocInfo.SetTimezone(ue.TimeZone)
 	}
 
-	if requestLocInfo.SupportedFeatures != "" {
-		provideLocInfo.SupportedFeatures = ranUe.SupportedFeatures
+	if ranUe != nil && requestLocInfo.GetSupportedFeatures() != "" {
+		provideLocInfo.SetSupportedFeatures(ranUe.SupportedFeatures)
 	}
 	return provideLocInfo, nil
 }

@@ -7,32 +7,54 @@
 package producer
 
 import (
+	ctxt "context"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/amf/consumer"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 )
 
-func UeContextHandler(s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{}) {
+func createTempBinaryFile(data []byte) (*os.File, error) {
+	tmpFile, err := os.CreateTemp("", "prefix")
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tmpFile.Write(data); err != nil {
+		tmpFile.Close()
+		os.Remove(tmpFile.Name())
+		return nil, err
+	}
+	if _, err = tmpFile.Seek(0, io.SeekStart); err != nil {
+		tmpFile.Close()
+		os.Remove(tmpFile.Name())
+		return nil, err
+	}
+	return tmpFile, nil
+}
+
+func UeContextHandler(ctx ctxt.Context, s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{}) {
 	switch msg := msg.(type) {
-	case models.CreateUeContextRequest:
-		r1, r2 := CreateUEContextProcedure(s1, msg)
+	case models.CreateUEContextRequest:
+		r1, r2 := createUEContextProcedure(s1, msg)
 		return r1, "", nil, r2
-	case models.UeContextRelease:
-		r1 := ReleaseUEContextProcedure(s1, msg)
+	case models.UEContextRelease:
+		r1 := releaseUEContextProcedure(s1, msg)
 		return nil, "", r1, nil
-	case models.UeContextTransferRequest:
-		r1, r2 := UEContextTransferProcedure(s1, msg)
+	case models.UEContextTransferRequest:
+		r1, r2 := ueContextTransferProcedure(s1, msg)
 		return r1, "", r2, nil
 	case models.AssignEbiData:
-		r1, r2, r3 := AssignEbiDataProcedure(s1, msg)
-		return r1, "", r3, r2
+		r1, r3 := assignEbiDataProcedure(s1, msg)
+		return r1, "", r3, nil
 	case models.UeRegStatusUpdateReqData:
-		r1, r2 := RegistrationStatusUpdateProcedure(s1, msg)
+		r1, r2 := registrationStatusUpdateProcedure(ctx, s1, msg)
 		return r1, "", r2, nil
 	}
 
@@ -43,18 +65,15 @@ func UeContextHandler(s1, s2 string, msg interface{}) (interface{}, string, inte
 func HandleCreateUEContextRequest(request *httpwrapper.Request) *httpwrapper.Response {
 	logger.CommLog.Infof("Handle Create UE Context Request")
 
-	createUeContextRequest := request.Body.(models.CreateUeContextRequest)
+	createUeContextRequest := request.Body.(models.CreateUEContextRequest)
 	ueContextID := request.Params["ueContextId"]
 
 	amfSelf := context.AMF_Self()
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	sbiMsg := context.SbiMsg{
 		UeContextId: ueContextID,
@@ -62,40 +81,34 @@ func HandleCreateUEContextRequest(request *httpwrapper.Request) *httpwrapper.Res
 		Msg:         createUeContextRequest,
 		Result:      make(chan context.SbiResponseMsg, 10),
 	}
-	var createUeContextRspData *models.CreateUeContextResponse
+	var createUeContextRspData *models.CreateUEContext201Response
 	var ueContextCreateErr *models.UeContextCreateError
 	ue.EventChannel.UpdateSbiHandler(UeContextHandler)
 	ue.EventChannel.SubmitMessage(sbiMsg)
 	msg := <-sbiMsg.Result
 	if msg.RespData != nil {
-		createUeContextRspData = msg.RespData.(*models.CreateUeContextResponse)
+		createUeContextRspData = msg.RespData.(*models.CreateUEContext201Response)
 	}
 	if msg.TransferErr != nil {
 		ueContextCreateErr = msg.TransferErr.(*models.UeContextCreateError)
 	}
-	// createUeContextResponse, ueContextCreateError := CreateUEContextProcedure(ueContextID, createUeContextRequest)
+	// createUeContextResponse, ueContextCreateError := createUEContextProcedure(ueContextID, createUeContextRequest)
 	if ueContextCreateErr != nil {
-		return httpwrapper.NewResponse(int(ueContextCreateErr.Error.Status), nil, ueContextCreateErr)
+		return httpwrapper.NewResponse(int(ueContextCreateErr.Error.GetStatus()), nil, ueContextCreateErr)
 	} else {
 		return httpwrapper.NewResponse(http.StatusCreated, nil, createUeContextRspData)
 	}
 }
 
-func CreateUEContextProcedure(ueContextID string, createUeContextRequest models.CreateUeContextRequest) (
-	*models.CreateUeContextResponse, *models.UeContextCreateError,
+func createUEContextProcedure(ueContextID string, createUeContextRequest models.CreateUEContextRequest) (
+	*models.CreateUEContext201Response, *models.UeContextCreateError,
 ) {
 	amfSelf := context.AMF_Self()
-	ueContextCreateData := createUeContextRequest.JsonData
+	ueContextCreateData, ok := createUeContextRequest.GetJsonDataOk()
 
-	if ueContextCreateData.UeContext == nil || ueContextCreateData.TargetId == nil ||
-		ueContextCreateData.PduSessionList == nil || ueContextCreateData.SourceToTargetData == nil ||
-		ueContextCreateData.N2NotifyUri == "" {
-		ueContextCreateError := &models.UeContextCreateError{
-			Error: &models.ProblemDetails{
-				Status: http.StatusForbidden,
-				Cause:  "HANDOVER_FAILURE",
-			},
-		}
+	if !ok {
+		problemDetails := utils.ProblemDetailsWithCause("Handover failure", http.StatusForbidden, "Failed to get JSON data", utils.CauseHandoverFailure)
+		ueContextCreateError := models.NewUeContextCreateError(*problemDetails)
 		return nil, ueContextCreateError
 	}
 	// create the UE context in target amf
@@ -109,31 +122,36 @@ func CreateUEContextProcedure(ueContextID string, createUeContextRequest models.
 	// 		},
 	// 	},
 	// }
-	ue.HandoverNotifyUri = ueContextCreateData.N2NotifyUri
+	ue.HandoverNotifyUri = ueContextCreateData.GetN2NotifyUri()
 
-	amfSelf.AmfRanFindByRanID(*ueContextCreateData.TargetId.RanNodeId)
+	amfSelf.AmfRanFindByRanID(*ueContextCreateData.TargetId.RanNodeId.Get())
 	supportedTAI := context.NewSupportedTAI()
 	supportedTAI.Tai.Tac = ueContextCreateData.TargetId.Tai.Tac
 	supportedTAI.Tai.PlmnId = ueContextCreateData.TargetId.Tai.PlmnId
 	// ue.N1N2MessageSubscribeInfo[ueContextID] = &models.UeN1N2InfoSubscriptionCreateData{
 	// 	N2NotifyCallbackUri: ueContextCreateData.N2NotifyUri,
 	// }
-	ue.UnauthenticatedSupi = ueContextCreateData.UeContext.SupiUnauthInd
+	ue.UnauthenticatedSupi = ueContextCreateData.UeContext.GetSupiUnauthInd()
 	// should be smInfo list
 
 	//for _, smInfo := range ueContextCreateData.PduSessionList {
-	//if smInfo.N2InfoContent.NgapIeType == "NgapIeType_HANDOVER_REQUIRED" {
+	//if smInfo.N2InfoContent.NgapIeType == "NGAPIETYPE_HANDOVER_REQUIRED" {
 	// ue.N1N2Message[amfSelf.Uri].Request.JsonData.N2InfoContainer.SmInfo = &smInfo
 	//}
 	//}
 
-	ue.RoutingIndicator = ueContextCreateData.UeContext.RoutingIndicator
+	ue.RoutingIndicator = ueContextCreateData.UeContext.GetRoutingIndicator()
 
 	// optional
-	ue.UdmGroupId = ueContextCreateData.UeContext.UdmGroupId
-	ue.AusfGroupId = ueContextCreateData.UeContext.AusfGroupId
+	ue.UdmGroupId = ueContextCreateData.UeContext.GetUdmGroupId()
+	ue.AusfGroupId = ueContextCreateData.UeContext.GetAusfGroupId()
 	// ueContextCreateData.UeContext.HpcfId
-	ue.RatType = ueContextCreateData.UeContext.RestrictedRatList[0] // minItem = -1
+	// RestrictedRatList contains RAT types the UE cannot use, so it must
+	// not be copied into ue.RatType (semantically inverted, and indexing
+	// [0] can panic on an empty list — minItem = -1 per spec). RatType is
+	// set from the access type during HandleRegistrationRequest
+	// (gmm/handler.go) and upgraded for NTN cells based on RATInformation
+	// from NGSetup.
 	// ueContextCreateData.UeContext.ForbiddenAreaList
 	// ueContextCreateData.UeContext.ServiceAreaRestriction
 	// ueContextCreateData.UeContext.RestrictedCoreNwTypeList
@@ -157,17 +175,16 @@ func CreateUEContextProcedure(ueContextID string, createUeContextRequest models.
 	// ueContextCreateData.UeContext.MmContextList
 	// ue.CurPduSession.PduSessionId = ueContextCreateData.UeContext.SessionContextList.
 	// ue.TraceData = ueContextCreateData.UeContext.TraceData
-	createUeContextResponse := new(models.CreateUeContextResponse)
-	createUeContextResponse.JsonData = &models.UeContextCreatedData{
-		UeContext: &models.UeContext{
+	createUeContextResponse := models.NewCreateUEContext201Response()
+	ueContextCreatedData := models.UeContextCreatedData{
+		UeContext: models.UeContext{
 			Supi: ueContextCreateData.UeContext.Supi,
 		},
+		PduSessionList: ueContextCreateData.PduSessionList,
 	}
+	ueContextCreatedData.SetPcfReselectedInd(false)
+	createUeContextResponse.SetJsonData(ueContextCreatedData)
 
-	// response.JsonData.TargetToSourceData =
-	// ue.N1N2Message[ueContextId].Request.JsonData.N2InfoContainer.SmInfo.N2InfoContent
-	createUeContextResponse.JsonData.PduSessionList = ueContextCreateData.PduSessionList
-	createUeContextResponse.JsonData.PcfReselectedInd = false
 	// TODO: When  Target AMF selects a nw PCF for AM policy, set the flag to true.
 
 	//response.UeContext = ueContextCreateData.UeContext
@@ -184,17 +201,14 @@ func CreateUEContextProcedure(ueContextID string, createUeContextRequest models.
 func HandleReleaseUEContextRequest(request *httpwrapper.Request) *httpwrapper.Response {
 	logger.CommLog.Info("Handle Release UE Context Request")
 
-	ueContextRelease := request.Body.(models.UeContextRelease)
+	ueContextRelease := request.Body.(models.UEContextRelease)
 	ueContextID := request.Params["ueContextId"]
 	amfSelf := context.AMF_Self()
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	sbiMsg := context.SbiMsg{
 		UeContextId: ueContextID,
@@ -206,32 +220,26 @@ func HandleReleaseUEContextRequest(request *httpwrapper.Request) *httpwrapper.Re
 	ue.EventChannel.SubmitMessage(sbiMsg)
 	msg := <-sbiMsg.Result
 
-	// problemDetails := ReleaseUEContextProcedure(ueContextID, ueContextRelease)
+	// problemDetails := releaseUEContextProcedure(ueContextID, ueContextRelease)
 	if msg.ProblemDetails != nil {
-		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).Status), nil, msg.ProblemDetails.(*models.ProblemDetails))
+		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).GetStatus()), nil, msg.ProblemDetails.(*models.ProblemDetails))
 	} else {
 		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
 }
 
-func ReleaseUEContextProcedure(ueContextID string, ueContextRelease models.UeContextRelease) *models.ProblemDetails {
+func releaseUEContextProcedure(ueContextID string, ueContextRelease models.UEContextRelease) *models.ProblemDetails {
 	amfSelf := context.AMF_Self()
 
 	// TODO: UE is emergency registered and the SUPI is not authenticated
-	if ueContextRelease.Supi != "" {
+	if ueContextRelease.GetSupi() != "" {
 		logger.GmmLog.Warnf("Emergency registered UE is not supported.")
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusForbidden,
-			Cause:  "UNSPECIFIED",
-		}
+		problemDetails := utils.ProblemDetailsUnspecified()
 		return problemDetails
 	}
 
-	if ueContextRelease.NgapCause == nil {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "MANDATORY_IE_MISSING",
-		}
+	if _, ok := ueContextRelease.GetNgapCauseOk(); !ok {
+		problemDetails := utils.ProblemDetailsMandatoryIeMissing("NgapCause is missing")
 		return problemDetails
 	}
 
@@ -240,10 +248,7 @@ func ReleaseUEContextProcedure(ueContextID string, ueContextRelease models.UeCon
 	if ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID); ok {
 		ue.Remove()
 	} else {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
 		return problemDetails
 	}
 
@@ -254,18 +259,15 @@ func ReleaseUEContextProcedure(ueContextID string, ueContextRelease models.UeCon
 func HandleUEContextTransferRequest(request *httpwrapper.Request) *httpwrapper.Response {
 	logger.CommLog.Info("Handle UE Context Transfer Request")
 
-	ueContextTransferRequest := request.Body.(models.UeContextTransferRequest)
+	ueContextTransferRequest := request.Body.(models.UEContextTransferRequest)
 	ueContextID := request.Params["ueContextId"]
 
 	amfSelf := context.AMF_Self()
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	sbiMsg := context.SbiMsg{
 		UeContextId: ueContextID,
@@ -273,56 +275,47 @@ func HandleUEContextTransferRequest(request *httpwrapper.Request) *httpwrapper.R
 		Msg:         ueContextTransferRequest,
 		Result:      make(chan context.SbiResponseMsg, 10),
 	}
-	var ueContextTransferResponse *models.UeContextTransferResponse
+	var ueContextTransferResponse *models.UEContextTransfer200Response
 	ue.EventChannel.UpdateSbiHandler(UeContextHandler)
 	ue.EventChannel.SubmitMessage(sbiMsg)
 	msg := <-sbiMsg.Result
 	if msg.RespData != nil {
-		ueContextTransferResponse = msg.RespData.(*models.UeContextTransferResponse)
+		ueContextTransferResponse = msg.RespData.(*models.UEContextTransfer200Response)
 	}
 
-	// ueContextTransferResponse, problemDetails := UEContextTransferProcedure(ueContextID, ueContextTransferRequest)
+	// ueContextTransferResponse, problemDetails := ueContextTransferProcedure(ueContextID, ueContextTransferRequest)
 	if msg.ProblemDetails != nil {
-		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).Status), nil, msg.ProblemDetails.(*models.ProblemDetails))
+		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).GetStatus()), nil, msg.ProblemDetails.(*models.ProblemDetails))
 	} else {
 		return httpwrapper.NewResponse(http.StatusOK, nil, ueContextTransferResponse)
 	}
 }
 
-func UEContextTransferProcedure(ueContextID string, ueContextTransferRequest models.UeContextTransferRequest) (
-	*models.UeContextTransferResponse, *models.ProblemDetails,
+func ueContextTransferProcedure(ueContextID string, ueContextTransferRequest models.UEContextTransferRequest) (
+	*models.UEContextTransfer200Response, *models.ProblemDetails,
 ) {
 	amfSelf := context.AMF_Self()
 
 	if ueContextTransferRequest.JsonData == nil {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "MANDATORY_IE_MISSING",
-		}
+		problemDetails := utils.ProblemDetailsMandatoryIeMissing("JsonData is missing")
 		return nil, problemDetails
 	}
 
-	UeContextTransferReqData := ueContextTransferRequest.JsonData
+	ueContextTransferReqData := ueContextTransferRequest.GetJsonData()
 
-	if UeContextTransferReqData.AccessType == "" || UeContextTransferReqData.Reason == "" {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "MANDATORY_IE_MISSING",
-		}
+	if ueContextTransferReqData.GetAccessType() == "" || ueContextTransferReqData.GetReason() == "" {
+		problemDetails := utils.ProblemDetailsMandatoryIeMissing("AccessType or Reason is missing")
 		return nil, problemDetails
 	}
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
 		return nil, problemDetails
 	}
 
-	ueContextTransferResponse := &models.UeContextTransferResponse{}
-	ueContextTransferResponse.JsonData = new(models.UeContextTransferRspData)
+	ueContextTransferResponse := models.NewUEContextTransfer200Response()
+	ueContextTransferResponse.SetJsonData(models.UeContextTransferRspData{})
 	ueContextTransferRspData := ueContextTransferResponse.JsonData
 
 	//if ue.GetAnType() != UeContextTransferReqData.AccessType {
@@ -333,14 +326,14 @@ func UEContextTransferProcedure(ueContextID string, ueContextTransferRequest mod
 	//}
 	//}
 
-	switch UeContextTransferReqData.Reason {
-	case models.TransferReason_INIT_REG:
+	switch ueContextTransferReqData.GetReason() {
+	case models.TRANSFERREASON_INIT_REG:
 		// TODO: check integrity of the registration request included in ueContextTransferRequest
 		// TODO: handle condition of TS 29.518 5.2.2.2.1.1 step 2a case b
-		ueContextTransferRspData.UeContext = buildUEContextModel(ue)
-	case models.TransferReason_MOBI_REG:
+		ueContextTransferRspData.SetUeContext(buildUEContextModel(ue))
+	case models.TRANSFERREASON_MOBI_REG:
 		// TODO: check integrity of the registration request included in ueContextTransferRequest
-		ueContextTransferRspData.UeContext = buildUEContextModel(ue)
+		ueContextTransferRspData.SetUeContext(buildUEContextModel(ue))
 
 		sessionContextList := &ueContextTransferRspData.UeContext.SessionContextList
 		ue.SmContextList.Range(func(key, value interface{}) bool {
@@ -349,28 +342,32 @@ func UEContextTransferProcedure(ueContextID string, ueContextTransferRequest mod
 			pduSessionContext := models.PduSessionContext{
 				PduSessionId: smContext.PduSessionID(),
 				SmContextRef: smContext.SmContextRef(),
-				SNssai:       &snssai,
+				SNssai:       snssai,
 				Dnn:          smContext.Dnn(),
 				AccessType:   smContext.AccessType(),
-				HsmfId:       smContext.HSmfID(),
-				VsmfId:       smContext.VSmfID(),
-				NsInstance:   smContext.NsInstance(),
 			}
+			pduSessionContext.SetHsmfId(smContext.HSmfID())
+			pduSessionContext.SetVsmfId(smContext.VSmfID())
+			pduSessionContext.SetNsInstance(smContext.NsInstance())
 			*sessionContextList = append(*sessionContextList, pduSessionContext)
 			return true
 		})
 
-		ueContextTransferRspData.UeRadioCapability = &models.N2InfoContent{
-			NgapMessageType: 0,
-			NgapIeType:      models.NgapIeType_UE_RADIO_CAPABILITY,
-			NgapData: &models.RefToBinaryData{
-				ContentId: "n2Info",
-			},
+		n2InfoContent := models.NewN2InfoContent(models.RefToBinaryData{
+			ContentId: "n2Info",
+		})
+		n2InfoContent.SetNgapMessageType(0)
+		n2InfoContent.SetNgapIeType(models.NGAPIETYPE_UE_RADIO_CAPABILITY)
+		ueContextTransferRspData.SetUeRadioCapability(*n2InfoContent)
+		tmpFile, err := createTempBinaryFile([]byte(ue.UeRadioCapability))
+		if err != nil {
+			logger.ProducerLog.Errorf("create binaryDataN2Information failed: %+v", err)
+			problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
+			return nil, problemDetails
 		}
-		b := []byte(ue.UeRadioCapability)
-		copy(ueContextTransferResponse.BinaryDataN2Information, b)
-	case models.TransferReason_MOBI_REG_UE_VALIDATED:
-		ueContextTransferRspData.UeContext = buildUEContextModel(ue)
+		ueContextTransferResponse.BinaryDataN2Information = &tmpFile
+	case models.TRANSFERREASON_MOBI_REG_UE_VALIDATED:
+		ueContextTransferRspData.SetUeContext(buildUEContextModel(ue))
 
 		sessionContextList := &ueContextTransferRspData.UeContext.SessionContextList
 		ue.SmContextList.Range(func(key, value interface{}) bool {
@@ -379,85 +376,88 @@ func UEContextTransferProcedure(ueContextID string, ueContextTransferRequest mod
 			pduSessionContext := models.PduSessionContext{
 				PduSessionId: smContext.PduSessionID(),
 				SmContextRef: smContext.SmContextRef(),
-				SNssai:       &snssai,
+				SNssai:       snssai,
 				Dnn:          smContext.Dnn(),
 				AccessType:   smContext.AccessType(),
-				HsmfId:       smContext.HSmfID(),
-				VsmfId:       smContext.VSmfID(),
-				NsInstance:   smContext.NsInstance(),
 			}
+			pduSessionContext.SetHsmfId(smContext.HSmfID())
+			pduSessionContext.SetVsmfId(smContext.VSmfID())
+			pduSessionContext.SetNsInstance(smContext.NsInstance())
 			*sessionContextList = append(*sessionContextList, pduSessionContext)
 			return true
 		})
 
-		ueContextTransferRspData.UeRadioCapability = &models.N2InfoContent{
-			NgapMessageType: 0,
-			NgapIeType:      models.NgapIeType_UE_RADIO_CAPABILITY,
-			NgapData: &models.RefToBinaryData{
-				ContentId: "n2Info",
-			},
+		ueRadioCapability := models.NewN2InfoContent(models.RefToBinaryData{
+			ContentId: "n2Info",
+		})
+		ueRadioCapability.SetNgapMessageType(0)
+		ueRadioCapability.SetNgapIeType(models.NGAPIETYPE_UE_RADIO_CAPABILITY)
+		ueContextTransferRspData.UeRadioCapability = ueRadioCapability
+		tmpFile, err := createTempBinaryFile([]byte(ue.UeRadioCapability))
+		if err != nil {
+			logger.ProducerLog.Errorf("create binaryDataN2Information failed: %+v", err)
+			problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
+			return nil, problemDetails
 		}
-		b := []byte(ue.UeRadioCapability)
-		copy(ueContextTransferResponse.BinaryDataN2Information, b)
+		ueContextTransferResponse.BinaryDataN2Information = &tmpFile
 	default:
-		logger.ProducerLog.Warnf("Invalid Transfer Reason: %+v", UeContextTransferReqData.Reason)
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusForbidden,
-			Cause:  "MANDATORY_IE_INCORRECT",
-			InvalidParams: []models.InvalidParam{
+		logger.ProducerLog.Warnf("Invalid Transfer Reason: %+v", ueContextTransferReqData.GetReason())
+		problemDetails := utils.ProblemDetailsWithInvalidParams(
+			"Mandatory IE incorrect",
+			http.StatusForbidden,
+			"Invalid transfer reason",
+			[]models.InvalidParam{
 				{
 					Param: "reason",
 				},
 			},
-		}
+		)
+		problemDetails.SetCause(utils.CauseMandatoryIeIncorrect)
 		return nil, problemDetails
 	}
 	return ueContextTransferResponse, nil
 }
 
-func buildUEContextModel(ue *context.AmfUe) *models.UeContext {
-	ueContext := new(models.UeContext)
-	ueContext.Supi = ue.Supi
-	ueContext.SupiUnauthInd = ue.UnauthenticatedSupi
+func buildUEContextModel(ue *context.AmfUe) models.UeContext {
+	ueContext := models.NewUeContext()
+	ueContext.SetSupi(ue.GetSupi())
+	ueContext.SetSupiUnauthInd(ue.UnauthenticatedSupi)
 
-	if ue.Gpsi != "" {
-		ueContext.GpsiList = append(ueContext.GpsiList, ue.Gpsi)
+	if gpsi := ue.GetGpsi(); gpsi != "" {
+		ueContext.GpsiList = append(ueContext.GpsiList, gpsi)
 	}
 
-	if ue.Pei != "" {
-		ueContext.Pei = ue.Pei
+	if pei := ue.GetPei(); pei != "" {
+		ueContext.SetPei(pei)
 	}
 
 	if ue.UdmGroupId != "" {
-		ueContext.UdmGroupId = ue.UdmGroupId
+		ueContext.SetUdmGroupId(ue.UdmGroupId)
 	}
 
 	if ue.AusfGroupId != "" {
-		ueContext.AusfGroupId = ue.AusfGroupId
+		ueContext.SetAusfGroupId(ue.AusfGroupId)
 	}
 
 	if ue.RoutingIndicator != "" {
-		ueContext.RoutingIndicator = ue.RoutingIndicator
+		ueContext.SetRoutingIndicator(ue.RoutingIndicator)
 	}
 
 	if ue.AccessAndMobilitySubscriptionData != nil {
-		if ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr != nil {
-			ueContext.SubUeAmbr = &models.Ambr{
-				Uplink:   ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Uplink,
-				Downlink: ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Downlink,
-			}
+		if ue.AccessAndMobilitySubscriptionData.HasSubscribedUeAmbr() {
+			ueContext.SubUeAmbr = models.NewAmbr(ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.GetUplink(), ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.GetDownlink())
 		}
-		if ue.AccessAndMobilitySubscriptionData.RfspIndex != 0 {
-			ueContext.SubRfsp = ue.AccessAndMobilitySubscriptionData.RfspIndex
+		if rfspIndex, ok := ue.AccessAndMobilitySubscriptionData.GetRfspIndexOk(); ok && rfspIndex != nil && *rfspIndex != 0 {
+			ueContext.SetSubRfsp(*rfspIndex)
 		}
 	}
 
 	if ue.PcfId != "" {
-		ueContext.PcfId = ue.PcfId
+		ueContext.SetPcfId(ue.PcfId)
 	}
 
 	if ue.AmPolicyUri != "" {
-		ueContext.PcfAmPolicyUri = ue.AmPolicyUri
+		ueContext.SetPcfAmPolicyUri(ue.AmPolicyUri)
 	}
 
 	if ue.AmPolicyAssociation != nil {
@@ -473,22 +473,23 @@ func buildUEContextModel(ue *context.AmfUe) *models.UeContext {
 	}
 
 	if ue.TraceData != nil {
-		ueContext.TraceData = ue.TraceData
+		ueContext.SetTraceData(*ue.TraceData)
 	}
-	return ueContext
+	return *ueContext
 }
 
-func buildAmPolicyReqTriggers(triggers []models.RequestTrigger) (amPolicyReqTriggers []models.AmPolicyReqTrigger) {
+func buildAmPolicyReqTriggers(triggers []models.RequestTrigger) (amPolicyReqTriggers []models.PolicyReqTrigger) {
 	for _, trigger := range triggers {
 		switch trigger {
-		case models.RequestTrigger_LOC_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_LOCATION_CHANGE)
-		case models.RequestTrigger_PRA_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_PRA_CHANGE)
-		case models.RequestTrigger_SERV_AREA_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_SARI_CHANGE)
-		case models.RequestTrigger_RFSP_CH:
-			amPolicyReqTriggers = append(amPolicyReqTriggers, models.AmPolicyReqTrigger_RFSP_INDEX_CHANGE)
+		case models.REQUESTTRIGGER_LOC_CH:
+			amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_LOCATION_CHANGE)
+		case models.REQUESTTRIGGER_PRA_CH:
+			amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_PRA_CHANGE)
+			// TODO: GA: POLICYREQTRIGGER_SARI_CHANGE and POLICYREQTRIGGER_RFSP_INDEX_CHANGE not implemented in context package
+			// case models.REQUESTTRIGGER_SERV_AREA_CH:
+			// 	amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_SARI_CHANGE)
+			// case models.REQUESTTRIGGER_RFSP_CH:
+			// 	amPolicyReqTriggers = append(amPolicyReqTriggers, models.POLICYREQTRIGGER_RFSP_INDEX_CHANGE)
 		}
 	}
 	return
@@ -506,11 +507,8 @@ func HandleAssignEbiDataRequest(request *httpwrapper.Request) *httpwrapper.Respo
 	// assignedEbiData, assignEbiError, problemDetails := AssignEbiDataProcedure(ueContextID, assignEbiData)
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	sbiMsg := context.SbiMsg{
 		UeContextId: ueContextID,
@@ -531,36 +529,33 @@ func HandleAssignEbiDataRequest(request *httpwrapper.Request) *httpwrapper.Respo
 	}
 
 	if msg.ProblemDetails != nil {
-		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).Status), nil, msg.ProblemDetails.(*models.ProblemDetails))
+		return httpwrapper.NewResponse(int(msg.ProblemDetails.(*models.ProblemDetails).GetStatus()), nil, msg.ProblemDetails.(*models.ProblemDetails))
 	} else if assignEbiErr != nil {
-		return httpwrapper.NewResponse(int(assignEbiErr.Error.Status), nil, assignEbiErr)
+		return httpwrapper.NewResponse(int(assignEbiErr.Error.GetStatus()), nil, assignEbiErr)
 	} else {
 		return httpwrapper.NewResponse(http.StatusOK, nil, assignEbiRspData)
 	}
 }
 
-func AssignEbiDataProcedure(ueContextID string, assignEbiData models.AssignEbiData) (
-	*models.AssignedEbiData, *models.AssignEbiError, *models.ProblemDetails,
+func assignEbiDataProcedure(ueContextID string, assignEbiData models.AssignEbiData) (
+	*models.AssignedEbiData, *models.ProblemDetails,
 ) {
 	amfSelf := context.AMF_Self()
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return nil, nil, problemDetails
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
+		return nil, problemDetails
 	}
 
-	// TODO: AssignEbiError not used, check it!
-	if _, ok := ue.SmContextFindByPDUSessionID(assignEbiData.PduSessionId); ok {
-		assignedEbiData := &models.AssignedEbiData{}
-		assignedEbiData.PduSessionId = assignEbiData.PduSessionId
-		return assignedEbiData, nil, nil
+	if _, ok := ue.SmContextFindByPDUSessionID(assignEbiData.GetPduSessionId()); ok {
+		assignedEbiData := models.NewAssignedEbiDataWithDefaults()
+		assignedEbiData.SetPduSessionId(assignEbiData.GetPduSessionId())
+		return assignedEbiData, nil
 	} else {
-		logger.ProducerLog.Errorln("ue.SmContextList is nil")
-		return nil, nil, nil
+		logger.ProducerLog.Errorf("no SM context found for PDU session ID %d", assignEbiData.GetPduSessionId())
+		problemDetails := utils.ProblemDetailsContextNotFound("SM context not found")
+		return nil, problemDetails
 	}
 }
 
@@ -570,11 +565,8 @@ func HandleRegistrationStatusUpdateRequest(request *httpwrapper.Request) *httpwr
 
 	ueRegStatusUpdateReqData, ok := request.Body.(models.UeRegStatusUpdateReqData)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "INVALID_BODY_FORMAT",
-		}
-		return httpwrapper.NewResponse(http.StatusBadRequest, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsWithCause("Invalid body format", http.StatusBadRequest, "Request body format is invalid", utils.CauseInvalidBodyFormat)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	ueContextID := request.Params["ueContextId"]
 	logger.CommLog.Infof("The Context ID for registration status update %s", ueContextID)
@@ -583,11 +575,8 @@ func HandleRegistrationStatusUpdateRequest(request *httpwrapper.Request) *httpwr
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusNotFound, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	sbiMsg := context.SbiMsg{
 		UeContextId: ueContextID,
@@ -600,58 +589,46 @@ func HandleRegistrationStatusUpdateRequest(request *httpwrapper.Request) *httpwr
 	ue.EventChannel.SubmitMessage(sbiMsg)
 	msg, read := <-sbiMsg.Result
 	if !read {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNoContent,
-			Cause:  "MESSAGE_NOT_RECEIVED",
-		}
-		return httpwrapper.NewResponse(http.StatusNoContent, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsWithCause("Message not received", http.StatusInternalServerError, "Message not received from channel", utils.CauseMessageNotReceived)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	ueRegStatusUpdateRspData, ok = msg.RespData.(*models.UeRegStatusUpdateRspData)
 	if !ok {
 		if msg.ProblemDetails != nil {
 			if problemDetails, ok := msg.ProblemDetails.(*models.ProblemDetails); ok {
-				return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+				return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 			}
 		}
 		// Handle unexpected response data type
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusInternalServerError,
-			Cause:  "UNEXPECTED_RESPONSE_TYPE",
-		}
-		return httpwrapper.NewResponse(http.StatusInternalServerError, nil, problemDetails)
+		problemDetails := utils.ProblemDetailsWithCause("Unexpected response type", http.StatusInternalServerError, "Unexpected response data type", utils.CauseUnexpectedResponseType)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 	return httpwrapper.NewResponse(http.StatusOK, nil, ueRegStatusUpdateRspData)
 }
 
-func RegistrationStatusUpdateProcedure(ueContextID string, ueRegStatusUpdateReqData models.UeRegStatusUpdateReqData) (
+func registrationStatusUpdateProcedure(ctx ctxt.Context, ueContextID string, ueRegStatusUpdateReqData models.UeRegStatusUpdateReqData) (
 	*models.UeRegStatusUpdateRspData, *models.ProblemDetails,
 ) {
 	amfSelf := context.AMF_Self()
 
 	// ueContextID must be a 5g GUTI (TS 29.518 6.1.3.2.4.5.1)
 	if !strings.HasPrefix(ueContextID, "5g-guti") {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusForbidden,
-			Cause:  "UNSPECIFIED",
-		}
+		problemDetails := utils.ProblemDetailsUnspecified()
 		return nil, problemDetails
 	}
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
+		problemDetails := utils.ProblemDetailsContextNotFound("UE context not found")
 		return nil, problemDetails
 	}
 
 	ueRegStatusUpdateRspData := new(models.UeRegStatusUpdateRspData)
 
-	if ueRegStatusUpdateReqData.TransferStatus == models.UeContextTransferStatus_TRANSFERRED {
+	if ueRegStatusUpdateReqData.TransferStatus == models.UECONTEXTTRANSFERSTATUS_TRANSFERRED {
 		// remove the individual ueContext resource and release any PDU session(s)
 		for _, pduSessionId := range ueRegStatusUpdateReqData.ToReleaseSessionList {
-			cause := models.Cause_REL_DUE_TO_SLICE_NOT_AVAILABLE
+			cause := models.CAUSE_REL_DUE_TO_SLICE_NOT_AVAILABLE
 			causeAll := &context.CauseAll{
 				Cause: &cause,
 			}
@@ -667,8 +644,8 @@ func RegistrationStatusUpdateProcedure(ueContextID string, ueRegStatusUpdateReqD
 			}
 		}
 
-		if ueRegStatusUpdateReqData.PcfReselectedInd {
-			problem, err := consumer.AMPolicyControlDelete(ue)
+		if ueRegStatusUpdateReqData.GetPcfReselectedInd() {
+			problem, err := consumer.AMPolicyControlDelete(ctx, ue)
 			if problem != nil {
 				logger.GmmLog.Errorf("AM Policy Control Delete Failed Problem[%+v]", problem)
 			} else if err != nil {

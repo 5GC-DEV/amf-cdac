@@ -8,21 +8,24 @@ package message
 import (
 	"os"
 
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/ngap-cdac/v2/aper"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/metrics"
 	"github.com/omec-project/amf/producer/callback"
 	"github.com/omec-project/amf/protos/sdcoreAmfServer"
-	"github.com/omec-project/aper"
 )
 
 func SendToRan(ran *context.AmfRan, packet []byte) {
 	defer func() {
-		err := recover()
-		if err != nil {
-			logger.NgapLog.Warnf("send error, gNB may have been lost: %+v", err)
+		if err := recover(); err != nil {
+			// Do not attribute this to the gNB. A lost association is reported by the
+			// guards below; reaching here means the AMF itself was in a state it did
+			// not expect -- a RanUe restored from the database with no transport, for
+			// one -- and the message was not sent.
+			logger.NgapLog.Errorf("internal fault while sending to gNB, message not sent: %+v", err)
 		}
 	}()
 
@@ -31,12 +34,26 @@ func SendToRan(ran *context.AmfRan, packet []byte) {
 		return
 	}
 
+	// A restored AmfRan has no logger: its own guards must not be what panics.
+	ranLog := ran.Log
+	if ranLog == nil {
+		ranLog = logger.NgapLog
+	}
+
 	if len(packet) == 0 {
-		ran.Log.Errorln("packet len is 0")
+		ranLog.Errorln("packet len is 0")
 		return
 	}
 
 	if context.AMF_Self().EnableSctpLb {
+		// A send on a nil channel blocks for ever. A restored AmfRan has no channel --
+		// it does not survive storage -- so without this the caller does not fail, it
+		// stops, holding whatever it holds. The guard mirrors the nil-Conn one below.
+		if ran.Amf2RanMsgChan == nil {
+			ranLog.Errorln("Ran msg chan is nil")
+			return
+		}
+
 		msg := &sdcoreAmfServer.AmfMessage{VerboseMsg: "Message from AMF"}
 		msg.Msg = packet
 		msg.Msgtype = sdcoreAmfServer.MsgType_AMF_MSG
@@ -46,22 +63,22 @@ func SendToRan(ran *context.AmfRan, packet []byte) {
 		ran.Amf2RanMsgChan <- msg
 	} else {
 		if ran.Conn == nil {
-			ran.Log.Errorln("Ran conn is nil")
+			ranLog.Errorln("Ran conn is nil")
 			return
 		}
 
 		if ran.Conn.RemoteAddr() == nil {
-			ran.Log.Errorln("Ran addr is nil")
+			ranLog.Errorln("Ran addr is nil")
 			return
 		}
 
-		ran.Log.Debugln("send NGAP message To Ran")
+		ranLog.Debugln("send NGAP message To Ran")
 
 		if n, err := ran.Conn.Write(packet); err != nil {
-			ran.Log.Errorf("send error: %+v", err)
+			ranLog.Errorf("send error: %+v", err)
 			return
 		} else {
-			ran.Log.Debugf("Write %d bytes", n)
+			ranLog.Debugf("Write %d bytes", n)
 		}
 	}
 }
@@ -124,20 +141,6 @@ func SendNGSetupFailure(ran *context.AmfRan, cause ngapType.Cause) {
 	pkt, err := BuildNGSetupFailure(cause)
 	if err != nil {
 		ran.Log.Errorf("build NGSetupFailure failed: %s", err.Error())
-		return
-	}
-	SendToRan(ran, pkt)
-}
-
-// partOfNGInterface: if reset type is "reset all", set it to nil TS 38.413 9.2.6.11
-func SendNGReset(ran *context.AmfRan, cause ngapType.Cause,
-	partOfNGInterface *ngapType.UEAssociatedLogicalNGConnectionList,
-) {
-	ran.Log.Infoln("send NG Reset")
-
-	pkt, err := BuildNGReset(cause, partOfNGInterface)
-	if err != nil {
-		ran.Log.Errorf("build NGReset failed: %s", err.Error())
 		return
 	}
 	SendToRan(ran, pkt)
@@ -215,13 +218,13 @@ func SendUEContextReleaseCommand(ue *context.RanUe, action context.RelAction, ca
 		return
 	}
 	ue.ReleaseAction = action
-	if ue.AmfUe != nil && ue.Ran != nil {
-		ue.AmfUe.ReleaseCause[ue.Ran.AnType] = &context.CauseAll{
-			NgapCause: &models.NgApCause{
-				Group: int32(causePresent),
-				Value: int32(cause),
-			},
-		}
+	// One read: checking ue.AmfUe and then calling through it are two separate reads of
+	// a field another goroutine clears, so the call can land on the nil the check just
+	// ruled out.
+	if amfUe := ue.GetAmfUe(); amfUe != nil && ue.Ran != nil {
+		amfUe.SetReleaseCause(ue.Ran.AnType, &context.CauseAll{
+			NgapCause: models.NewNgApCause(int32(causePresent), int32(cause)),
+		})
 	}
 	SendToRanUe(ue, pkt)
 }
@@ -242,22 +245,6 @@ func SendErrorIndication(ran *context.AmfRan, amfUeNgapId, ranUeNgapId *int64, c
 		return
 	}
 	SendToRan(ran, pkt)
-}
-
-func SendUERadioCapabilityCheckRequest(ue *context.RanUe) {
-	if ue == nil {
-		logger.NgapLog.Errorln("RanUe is nil")
-		return
-	}
-
-	ue.Log.Infoln("send UE Radio Capability Check Request")
-
-	pkt, err := BuildUERadioCapabilityCheckRequest(ue)
-	if err != nil {
-		ue.Log.Errorf("build UERadioCapabilityCheckRequest failed: %s", err.Error())
-		return
-	}
-	SendToRanUe(ue, pkt)
 }
 
 func SendHandoverCancelAcknowledge(ue *context.RanUe, criticalityDiagnostics *ngapType.CriticalityDiagnostics) {
@@ -365,7 +352,7 @@ func SendInitialContextSetupRequest(
 	nasPdu []byte,
 	pduSessionResourceSetupRequestList *ngapType.PDUSessionResourceSetupListCxtReq,
 	rrcInactiveTransitionReportRequest *ngapType.RRCInactiveTransitionReportRequest,
-	coreNetworkAssistanceInfo *ngapType.CoreNetworkAssistanceInformation,
+	coreNetworkAssistanceInfo *ngapType.CoreNetworkAssistanceInformationForInactive,
 	emergencyFallbackIndicator *ngapType.EmergencyFallbackIndicator,
 ) {
 	if amfUe == nil {
@@ -389,31 +376,6 @@ func SendInitialContextSetupRequest(
 		return
 	}
 	amfUe.RanUe[anType].SentInitialContextSetupRequest = true
-	NasSendToRan(amfUe, anType, pkt)
-}
-
-func SendUEContextModificationRequest(
-	amfUe *context.AmfUe,
-	anType models.AccessType,
-	oldAmfUeNgapID *int64,
-	rrcInactiveTransitionReportRequest *ngapType.RRCInactiveTransitionReportRequest,
-	coreNetworkAssistanceInfo *ngapType.CoreNetworkAssistanceInformation,
-	mobilityRestrictionList *ngapType.MobilityRestrictionList,
-	emergencyFallbackIndicator *ngapType.EmergencyFallbackIndicator,
-) {
-	if amfUe == nil {
-		logger.NgapLog.Errorln("AmfUe is nil")
-		return
-	}
-
-	amfUe.RanUe[anType].Log.Infoln("send UE Context Modification Request")
-
-	pkt, err := BuildUEContextModificationRequest(amfUe, anType, oldAmfUeNgapID, rrcInactiveTransitionReportRequest,
-		coreNetworkAssistanceInfo, mobilityRestrictionList, emergencyFallbackIndicator)
-	if err != nil {
-		amfUe.RanUe[anType].Log.Errorf("build UEContextModificationRequest failed: %s", err.Error())
-		return
-	}
 	NasSendToRan(amfUe, anType, pkt)
 }
 
@@ -560,7 +522,7 @@ func SendPathSwitchRequestAcknowledge(
 	pduSessionResourceSwitchedList ngapType.PDUSessionResourceSwitchedList,
 	pduSessionResourceReleasedList ngapType.PDUSessionResourceReleasedListPSAck,
 	newSecurityContextIndicator bool,
-	coreNetworkAssistanceInformation *ngapType.CoreNetworkAssistanceInformation,
+	coreNetworkAssistanceInformation *ngapType.CoreNetworkAssistanceInformationForInactive,
 	rrcInactiveTransitionReportRequest *ngapType.RRCInactiveTransitionReportRequest,
 	criticalityDiagnostics *ngapType.CriticalityDiagnostics,
 ) {
@@ -663,10 +625,10 @@ func SendPaging(ue *context.AmfUe, ngapBuf []byte) {
 	// if err != nil {
 	// 	ngaplog.Errorf("build Paging failed: %s", err.Error())
 	// }
-	taiList := ue.RegistrationArea[models.AccessType__3_GPP_ACCESS]
+	taiList := ue.RegistrationArea[models.ACCESSTYPE__3_GPP_ACCESS]
 	context.AMF_Self().AmfRanPool.Range(func(key, value interface{}) bool {
 		ran := value.(*context.AmfRan)
-		for _, item := range ran.SupportedTAList {
+		for _, item := range ran.SupportedTAListSnapshot() {
 			if context.InTaiList(item.Tai, taiList) {
 				ue.GmmLog.Infof("send Paging to TAI(%+v, Tac:%+v)",
 					item.Tai.PlmnId, item.Tai.Tac)
@@ -683,7 +645,7 @@ func SendPaging(ue *context.AmfUe, ngapBuf []byte) {
 			ue.GmmLog.Warnf("T3513 expires, retransmit Paging (retry: %d)", expireTimes)
 			context.AMF_Self().AmfRanPool.Range(func(key, value interface{}) bool {
 				ran := value.(*context.AmfRan)
-				for _, item := range ran.SupportedTAList {
+				for _, item := range ran.SupportedTAListSnapshot() {
 					if context.InTaiList(item.Tai, taiList) {
 						SendToRan(ran, ngapBuf)
 						break
@@ -695,8 +657,8 @@ func SendPaging(ue *context.AmfUe, ngapBuf []byte) {
 			ue.GmmLog.Warnf("T3513 expires %d times, abort paging procedure", cfg.MaxRetryTimes)
 			ue.T3513 = nil // clear the timer
 			metrics.IncrementUePagingFailStats(context.AMF_Self().NfId, ue.Suci, "success")
-			if ue.GetOnGoing(models.AccessType__3_GPP_ACCESS).Procedure != context.OnGoingProcedureN2Handover {
-				callback.SendN1N2TransferFailureNotification(ue, models.N1N2MessageTransferCause_UE_NOT_RESPONDING)
+			if ue.GetOnGoing(models.ACCESSTYPE__3_GPP_ACCESS).Procedure != context.OnGoingProcedureN2Handover {
+				callback.SendN1N2TransferFailureNotification(ue, models.N1N2MESSAGETRANSFERCAUSE_UE_NOT_RESPONDING)
 			}
 		})
 	}
@@ -797,59 +759,6 @@ func SendAMFStatusIndication(ran *context.AmfRan, unavailableGUAMIList ngapType.
 	SendToRan(ran, pkt)
 }
 
-// TS 23.501 5.19.5.2
-// amfOverloadResponse: the required behaviour of NG-RAN, provided by AMF
-// amfTrafficLoadReductionIndication(int 1~99): indicates the percentage of the type, set to 0 if does not need this ie
-// of traffic relative to the instantaneous incoming rate at the NG-RAN node, provided by AMF
-// overloadStartNSSAIList: overload slices, provide by AMF
-func SendOverloadStart(
-	ran *context.AmfRan,
-	amfOverloadResponse *ngapType.OverloadResponse,
-	amfTrafficLoadReductionIndication int64,
-	overloadStartNSSAIList *ngapType.OverloadStartNSSAIList,
-) {
-	if ran == nil {
-		logger.NgapLog.Errorln("Ran is nil")
-		return
-	}
-
-	ran.Log.Infoln("send Overload Start")
-
-	if amfTrafficLoadReductionIndication != 0 &&
-		(amfTrafficLoadReductionIndication < 1 || amfTrafficLoadReductionIndication > 99) {
-		ran.Log.Errorln("AmfTrafficLoadReductionIndication out of range (should be 1 ~ 99)")
-		return
-	}
-
-	if overloadStartNSSAIList != nil && len(overloadStartNSSAIList.List) > context.MaxNumOfSlice {
-		ran.Log.Errorln("NSSAI List out of range")
-		return
-	}
-
-	pkt, err := BuildOverloadStart(amfOverloadResponse, amfTrafficLoadReductionIndication, overloadStartNSSAIList)
-	if err != nil {
-		ran.Log.Errorf("build OverloadStart failed: %s", err.Error())
-		return
-	}
-	SendToRan(ran, pkt)
-}
-
-func SendOverloadStop(ran *context.AmfRan) {
-	if ran == nil {
-		logger.NgapLog.Errorln("Ran is nil")
-		return
-	}
-
-	ran.Log.Infoln("send Overload Stop")
-
-	pkt, err := BuildOverloadStop()
-	if err != nil {
-		ran.Log.Errorf("build OverloadStop failed: %s", err.Error())
-		return
-	}
-	SendToRan(ran, pkt)
-}
-
 // SONConfigurationTransfer = sONConfigurationTransfer from uplink Ran Configuration Transfer
 func SendDownlinkRanConfigurationTransfer(ran *context.AmfRan, transfer *ngapType.SONConfigurationTransfer) {
 	if ran == nil {
@@ -865,51 +774,6 @@ func SendDownlinkRanConfigurationTransfer(ran *context.AmfRan, transfer *ngapTyp
 		return
 	}
 	SendToRan(ran, pkt)
-}
-
-// NRPPa PDU is by pass
-// NRPPa PDU is from LMF define in 4.13.5.6
-func SendDownlinkNonUEAssociatedNRPPATransport(ue *context.RanUe, nRPPaPDU ngapType.NRPPaPDU) {
-	if ue == nil {
-		logger.NgapLog.Errorln("RanUe is nil")
-		return
-	}
-
-	ue.Log.Infoln("send Downlink Non UE Associated NRPPA Transport")
-
-	if len(nRPPaPDU.Value) == 0 {
-		ue.Log.Errorln("length of NRPPA-PDU is 0")
-		return
-	}
-
-	pkt, err := BuildDownlinkNonUEAssociatedNRPPATransport(ue, nRPPaPDU)
-	if err != nil {
-		ue.Log.Errorf("build DownlinkNonUEAssociatedNRPPATransport failed: %s", err.Error())
-		return
-	}
-	SendToRanUe(ue, pkt)
-}
-
-func SendDeactivateTrace(amfUe *context.AmfUe, anType models.AccessType) {
-	if amfUe == nil {
-		logger.NgapLog.Errorln("AmfUe is nil")
-		return
-	}
-
-	ranUe := amfUe.RanUe[anType]
-	if ranUe == nil {
-		logger.NgapLog.Errorln("RanUe is nil")
-		return
-	}
-
-	ranUe.Log.Infoln("send Deactivate Trace")
-
-	pkt, err := BuildDeactivateTrace(amfUe, anType)
-	if err != nil {
-		ranUe.Log.Errorf("build DeactivateTrace failed: %s", err.Error())
-		return
-	}
-	SendToRanUe(ranUe, pkt)
 }
 
 // AOI List is from SMF
@@ -950,64 +814,6 @@ func SendLocationReportingControl(
 	pkt, err := BuildLocationReportingControl(ue, AOIList, LocationReportingReferenceIDToBeCancelled, eventType)
 	if err != nil {
 		ue.Log.Errorf("build LocationReportingControl failed: %s", err.Error())
-		return
-	}
-	SendToRanUe(ue, pkt)
-}
-
-func SendUETNLABindingReleaseRequest(ue *context.RanUe) {
-	if ue == nil {
-		logger.NgapLog.Errorln("RanUe is nil")
-		return
-	}
-
-	ue.Log.Infoln("send UE TNLA Binging Release Request")
-
-	pkt, err := BuildUETNLABindingReleaseRequest(ue)
-	if err != nil {
-		ue.Log.Errorf("build UETNLABindingReleaseRequest failed: %s", err.Error())
-		return
-	}
-	SendToRanUe(ue, pkt)
-}
-
-// Weight Factor associated with each of the TNL association within the AMF
-func SendAMFConfigurationUpdate(ran *context.AmfRan, usage ngapType.TNLAssociationUsage,
-	weightfactor ngapType.TNLAddressWeightFactor,
-) {
-	if ran == nil {
-		logger.NgapLog.Errorln("Ran is nil")
-		return
-	}
-
-	ran.Log.Infoln("send AMF Configuration Update")
-
-	pkt, err := BuildAMFConfigurationUpdate(usage, weightfactor)
-	if err != nil {
-		ran.Log.Errorf("build AMFConfigurationUpdate failed: %s", err.Error())
-		return
-	}
-	SendToRan(ran, pkt)
-}
-
-// NRPPa PDU is a pdu from LMF to RAN defined in TS 23.502 4.13.5.5 step 3
-// NRPPa PDU is by pass
-func SendDownlinkUEAssociatedNRPPaTransport(ue *context.RanUe, nRPPaPDU ngapType.NRPPaPDU) {
-	if ue == nil {
-		logger.NgapLog.Errorln("RanUe is nil")
-		return
-	}
-
-	ue.Log.Infoln("send Downlink UE Associated NRPPa Transport")
-
-	if len(nRPPaPDU.Value) == 0 {
-		ue.Log.Errorln("length of NRPPA-PDU is 0")
-		return
-	}
-
-	pkt, err := BuildDownlinkUEAssociatedNRPPaTransport(ue, nRPPaPDU)
-	if err != nil {
-		ue.Log.Errorf("build DownlinkUEAssociatedNRPPaTransport failed: %s", err.Error())
 		return
 	}
 	SendToRanUe(ue, pkt)

@@ -9,31 +9,34 @@ import (
 	"net/http"
 	"reflect"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 )
 
+const headerLocation = "Location"
+
 // TS 29.518 5.2.2.5.1
 func HandleAMFStatusChangeSubscribeRequest(request *httpwrapper.Request) *httpwrapper.Response {
 	logger.CommLog.Info("Handle AMF Status Change Subscribe Request")
 
-	subscriptionDataReq := request.Body.(models.SubscriptionData)
+	subscriptionDataReq := request.Body.(models.SubscriptionDataAmf)
 
 	subscriptionDataRsp, locationHeader, problemDetails := AMFStatusChangeSubscribeProcedure(subscriptionDataReq)
 	if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 
 	headers := http.Header{
-		"Location": {locationHeader},
+		headerLocation: {locationHeader},
 	}
 	return httpwrapper.NewResponse(http.StatusCreated, headers, subscriptionDataRsp)
 }
 
-func AMFStatusChangeSubscribeProcedure(subscriptionDataReq models.SubscriptionData) (
-	subscriptionDataRsp models.SubscriptionData, locationHeader string, problemDetails *models.ProblemDetails,
+func AMFStatusChangeSubscribeProcedure(subscriptionDataReq models.SubscriptionDataAmf) (
+	subscriptionDataRsp models.SubscriptionDataAmf, locationHeader string, problemDetails *models.ProblemDetails,
 ) {
 	amfSelf := context.AMF_Self()
 
@@ -52,10 +55,7 @@ func AMFStatusChangeSubscribeProcedure(subscriptionDataReq models.SubscriptionDa
 		logger.CommLog.Infof("new AMF Status Subscription[%s]", newSubscriptionID)
 		return
 	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusForbidden,
-			Cause:  "UNSPECIFIED",
-		}
+		problemDetails = utils.ProblemDetailsUnspecified()
 		return
 	}
 }
@@ -68,7 +68,7 @@ func HandleAMFStatusChangeUnSubscribeRequest(request *httpwrapper.Request) *http
 
 	problemDetails := AMFStatusChangeUnSubscribeProcedure(subscriptionID)
 	if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
@@ -78,10 +78,7 @@ func AMFStatusChangeUnSubscribeProcedure(subscriptionID string) (problemDetails 
 	amfSelf := context.AMF_Self()
 
 	if _, ok := amfSelf.FindAMFStatusSubscription(subscriptionID); !ok {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "SUBSCRIPTION_NOT_FOUND",
-		}
+		problemDetails = utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "AMF status subscription not found", utils.CauseSubscriptionNotFound)
 	} else {
 		logger.CommLog.Debugf("Delete AMF status subscription[%s]", subscriptionID)
 		amfSelf.DeleteAMFStatusSubscription(subscriptionID)
@@ -93,29 +90,25 @@ func AMFStatusChangeUnSubscribeProcedure(subscriptionID string) (problemDetails 
 func HandleAMFStatusChangeSubscribeModify(request *httpwrapper.Request) *httpwrapper.Response {
 	logger.CommLog.Info("Handle AMF Status Change Subscribe Modify Request")
 
-	updateSubscriptionData := request.Body.(models.SubscriptionData)
+	updateSubscriptionData := request.Body.(models.SubscriptionDataAmf)
 	subscriptionID := request.Params["subscriptionId"]
 
 	updatedSubscriptionData, problemDetails := AMFStatusChangeSubscribeModifyProcedure(subscriptionID,
 		updateSubscriptionData)
 	if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusAccepted, nil, updatedSubscriptionData)
 	}
 }
 
-func AMFStatusChangeSubscribeModifyProcedure(subscriptionID string, subscriptionData models.SubscriptionData) (
-	*models.SubscriptionData, *models.ProblemDetails,
+func AMFStatusChangeSubscribeModifyProcedure(subscriptionID string, subscriptionData models.SubscriptionDataAmf) (
+	*models.SubscriptionDataAmf, *models.ProblemDetails,
 ) {
 	amfSelf := context.AMF_Self()
 
 	if currentSubscriptionData, ok := amfSelf.FindAMFStatusSubscription(subscriptionID); !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusForbidden,
-			Cause:  "Forbidden",
-		}
-		return nil, problemDetails
+		return nil, utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "AMF status subscription not found", utils.CauseSubscriptionNotFound)
 	} else {
 		logger.CommLog.Debugf("Modify AMF status subscription[%s]", subscriptionID)
 

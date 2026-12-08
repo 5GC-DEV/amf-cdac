@@ -6,25 +6,56 @@
 package context
 
 import (
-	"encoding/json"
+	"bytes"
 	"fmt"
 	"os"
 	"sync"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
 	"github.com/5GC-DEV/util-cdac/mongoapi"
+	"github.com/bytedance/sonic"
 	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
-	"go.mongodb.org/mongo-driver/bson"
+	"github.com/omec-project/amf/metrics"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var dbMutex sync.Mutex
 
+const (
+	dbWriteWorkers   = 4
+	dbWriteQueueSize = 256
+)
+
+type dbWriteOp struct {
+	filter bson.M
+	data   bson.M
+}
+
+var (
+	dbWriteCh   = make(chan dbWriteOp, dbWriteQueueSize)
+	dbWriteOnce sync.Once
+)
+
+func startDBWriteWorkers() {
+	dbWriteOnce.Do(func() {
+		for range dbWriteWorkers {
+			go func() {
+				for op := range dbWriteCh {
+					if _, postErr := mongoapi.CommonDBClient.RestfulAPIPost(AmfUeDataColl, op.filter, op.data); postErr != nil {
+						logger.DataRepoLog.Warnln(postErr)
+					}
+				}
+			}()
+		}
+	})
+}
+
 type CustomFieldsAmfUe struct {
 	State       map[models.AccessType]string `json:"state"`
 	SmCtxList   map[string]SmContext         `json:"smCtxList"`
-	N1N2Message N1N2Message                  `json:"n1n2Msg"`
+	N1N2Message *N1N2Message                 `json:"n1n2Msg,omitempty"`
 	ULCount     uint32                       `json:"ulCount"`
 	DLCount     uint32                       `json:"dlCount"`
 	RanUeNgapId int64                        `json:"ranUeNgapId"`
@@ -115,42 +146,91 @@ func SetupAmfCollection() {
 	if err != nil {
 		logger.DataRepoLog.Errorf("Create index failed on RanUeNgapID field.")
 	}*/
+	startDBWriteWorkers()
+}
+
+// amfJSONBufInitialCap is the initial capacity for pooled JSON encoding buffers
+// (32 KiB covers typical UE context sizes without frequent reallocation).
+const amfJSONBufInitialCap = 32 * 1024
+
+// amfJSONBufPool pools the bytes.Buffer used for sonic encoding to reduce GC pressure.
+var amfJSONBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, amfJSONBufInitialCap)) },
 }
 
 func ToBsonM(data *AmfUe) (ret bson.M) {
-	tmp, err := json.Marshal(data)
-	if err != nil {
-		logger.DataRepoLog.Errorf("amfue marshall error: %v", err)
+	buf := amfJSONBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := sonic.ConfigDefault.NewEncoder(buf)
+	if err := enc.Encode(data); err != nil {
+		amfJSONBufPool.Put(buf)
+		logger.DataRepoLog.Errorf("amfue marshal error: %v", err)
+		return
 	}
-	err = json.Unmarshal(tmp, &ret)
-	if err != nil {
-		logger.DataRepoLog.Errorf("amfue unmarshall error: %v", err)
+	if err := sonic.Unmarshal(buf.Bytes(), &ret); err != nil {
+		logger.DataRepoLog.Errorf("amfue unmarshal error: %v", err)
 	}
-
+	amfJSONBufPool.Put(buf)
 	return
 }
 
 func StoreContextInDB(ue *AmfUe) {
 	self := AMF_Self()
-	if self.EnableDbStore {
-		amfUeBsonA := ToBsonM(ue)
-		filter := bson.M{"supi": ue.Supi}
-
-		_, postErr := mongoapi.CommonDBClient.RestfulAPIPost(AmfUeDataColl, filter, amfUeBsonA)
-		if postErr != nil {
-			logger.DataRepoLog.Warnln(postErr)
-		}
+	if !self.EnableDbStore {
+		return
+	}
+	// Serialize synchronously (snapshot before next EventChannel message can modify ue).
+	amfUeBsonA := ToBsonM(ue)
+	if amfUeBsonA == nil {
+		return
+	}
+	filter := bson.M{"supi": ue.GetSupi()}
+	select {
+	case dbWriteCh <- dbWriteOp{filter: filter, data: amfUeBsonA}:
+	default:
+		metrics.IncrementDbWriteDropped()
+		logger.DataRepoLog.Warnf("DB write queue full, dropping store for supi=%s", ue.GetSupi())
 	}
 }
 
 func DeleteContextFromDB(ue *AmfUe) {
 	self := AMF_Self()
 	if self.EnableDbStore {
-		filter := bson.M{"supi": ue.Supi}
+		filter := bson.M{"supi": ue.GetSupi()}
 
 		delErr := mongoapi.CommonDBClient.RestfulAPIDeleteOne(AmfUeDataColl, filter)
 		if delErr != nil {
 			logger.DataRepoLog.Warnln(delErr)
+		}
+	}
+}
+
+// dropEmptyEnumValues removes keys whose value is an empty string, in place, walking
+// nested objects and arrays.
+//
+// Decoding an object into Go treats an absent key and an empty string identically -- the
+// field is left at its zero value -- with one exception: the strict 3GPP enum decoders
+// refuse an empty value, and refuse the whole document with it. A stored context that is
+// only partly populated therefore becomes unreadable, and it does not take much: an
+// optional container written with no class, or ngKsi.tsc on a UE stored before
+// authentication finished.
+//
+// This runs only after a strict decode has already failed, so a well-formed record is
+// never touched by it.
+func dropEmptyEnumValues(value any) {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, held := range typed {
+			if str, isString := held.(string); isString && str == "" {
+				delete(typed, key)
+				continue
+			}
+
+			dropEmptyEnumValues(held)
+		}
+	case []any:
+		for _, held := range typed {
+			dropEmptyEnumValues(held)
 		}
 	}
 }
@@ -166,26 +246,46 @@ func DbFetch(collName string, filter bson.M) *AmfUe {
 	if len(result) == 0 {
 		return nil
 	}
-	err := json.Unmarshal(mapToByte(result), ue)
+
+	err := sonic.Unmarshal(mapToByte(result), ue)
 	if err != nil {
-		logger.DataRepoLog.Errorf("amfue unmarshall error: %v", err)
-		return nil
+		// Retry without the empty values a strict enum decoder refuses. Records written
+		// before those values stopped being written are still in deployed databases,
+		// and a UE whose record cannot be read is a UE that cannot be paged.
+		strictErr := err
+
+		dropEmptyEnumValues(result)
+
+		ue = &AmfUe{}
+		ue.init()
+
+		if err = sonic.Unmarshal(mapToByte(result), ue); err != nil {
+			// Not the same thing as an absent document, and conflating them is what
+			// hid this for months: the context is there and unreadable, which is a
+			// fault to fix rather than a subscriber to go looking for.
+			logger.DataRepoLog.Errorf("stored UE context exists but could not be decoded: %v", err)
+
+			return nil
+		}
+
+		logger.DataRepoLog.Warnf("read a stored UE context that a strict decode refused (%v); "+
+			"empty values were dropped", strictErr)
 	}
 
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 
-	ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUe = ue
-	AMF_Self().RanUePool.Store(ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId, ue.RanUe[models.AccessType__3_GPP_ACCESS])
+	ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS].SetAmfUe(ue)
+	AMF_Self().RanUePool.Store(ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS].AmfUeNgapId, ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS])
 	AMF_Self().UePool.Store(ue.Supi, ue)
 	ue.EventChannel = nil
-	ue.NASLog = logger.NasLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId))
-	ue.GmmLog = logger.GmmLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId))
-	ue.TxLog = logger.GmmLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId))
+	ue.NASLog = logger.NasLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS].AmfUeNgapId))
+	ue.GmmLog = logger.GmmLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS].AmfUeNgapId))
+	ue.TxLog = logger.GmmLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS].AmfUeNgapId))
 	ue.ProducerLog = logger.ProducerLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", ue.Supi))
 	ue.AmfInstanceName = os.Getenv("HOSTNAME")
 	ue.AmfInstanceIp = os.Getenv("POD_IP")
-	ue.TxLog.Errorln("amfue fetched")
+	ue.TxLog.Debugln("amfue fetched")
 	return ue
 }
 
@@ -196,7 +296,7 @@ func DbFetchRanUeByRanUeNgapID(ranUeNgapID int64, ran *AmfRan) *RanUe {
 
 	ue := DbFetch(AmfUeDataColl, filter)
 	if ue == nil {
-		logger.DataRepoLog.Errorln("DbFetchRanUeByRanUeNgapID: no document found for ranUeNgapID", ranUeNgapID)
+		logger.DataRepoLog.Debugln("DbFetchRanUeByRanUeNgapID: no document found for ranUeNgapID", ranUeNgapID)
 		return nil
 	}
 
@@ -209,7 +309,7 @@ func DbFetchRanUeByRanUeNgapID(ranUeNgapID int64, ran *AmfRan) *RanUe {
 	if ranUe != nil {
 		return ranUe
 	}
-	return ue.RanUe[models.AccessType__3_GPP_ACCESS]
+	return ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS]
 }
 
 func DbFetchRanUeByAmfUeNgapID(amfUeNgapID int64) *RanUe {
@@ -231,7 +331,7 @@ func DbFetchRanUeByAmfUeNgapID(amfUeNgapID int64) *RanUe {
 	if ranUe != nil {
 		return ranUe
 	}
-	return ue.RanUe[models.AccessType__3_GPP_ACCESS]
+	return ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS]
 }
 
 func DbFetchUeByGuti(guti string) (ue *AmfUe, ok bool) {
@@ -294,9 +394,9 @@ func DbFetchAllEntries() (ueList []*AmfUe) {
 	for _, val := range results {
 		ue = &AmfUe{}
 		ue.init()
-		err := json.Unmarshal(mapToByte(val), ue)
+		err := sonic.Unmarshal(mapToByte(val), ue)
 		if err != nil {
-			logger.DataRepoLog.Errorf("amfue unmarshall error: %v", err)
+			logger.DataRepoLog.Errorf("amfue unmarshal error: %v", err)
 			return nil
 		}
 		ueList = append(ueList, ue)

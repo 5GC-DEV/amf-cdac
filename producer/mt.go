@@ -7,15 +7,17 @@
 package producer
 
 import (
+	ctxt "context"
 	"net/http"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 )
 
-func MtHandler(s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{}) {
+func MtHandler(ctx ctxt.Context, s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{}) {
 	switch msg := msg.(type) {
 	case string:
 		r1, r2 := ProvideDomainSelectionInfoProcedure(s1, s2, msg)
@@ -37,11 +39,8 @@ func HandleProvideDomainSelectionInfoRequest(request *httpwrapper.Request) *http
 	amfSelf := context.AMF_Self()
 
 	if ue, ok = amfSelf.AmfUeFindByUeContextID(ueContextID); !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+		pd := utils.ProblemDetailsContextNotFound("UE context not found")
+		return httpwrapper.NewResponse(int(pd.GetStatus()), nil, pd)
 	}
 	sbiMsg := context.SbiMsg{
 		UeContextId: ueContextID,
@@ -59,7 +58,12 @@ func HandleProvideDomainSelectionInfoRequest(request *httpwrapper.Request) *http
 	// ueContextInfo, problemDetails := ProvideDomainSelectionInfoProcedure(ueContextID,
 	//	infoClassQuery, supportedFeaturesQuery)
 	if msg.ProblemDetails != nil {
-		return httpwrapper.NewResponse(int(msg.ProblemDetails.(models.ProblemDetails).Status), nil, msg.ProblemDetails.(models.ProblemDetails))
+		problemDetails := msg.ProblemDetails.(*models.ProblemDetails)
+		status := problemDetails.GetStatus()
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		return httpwrapper.NewResponse(int(status), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusOK, nil, ueContextInfo)
 	}
@@ -72,25 +76,25 @@ func ProvideDomainSelectionInfoProcedure(ueContextID string, infoClassQuery stri
 
 	ue, ok := amfSelf.AmfUeFindByUeContextID(ueContextID)
 	if !ok {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return nil, problemDetails
+		return nil, utils.ProblemDetailsContextNotFound("UE context not found")
 	}
 
-	ueContextInfo := new(models.UeContextInfo)
+	ueContextInfo := models.NewUeContextInfo()
 
 	// TODO: Error Status 307, 403 in TS29.518 Table 6.3.3.3.3.1-3
 	anType := ue.GetAnType()
 	if anType != "" && infoClassQuery != "" {
 		ranUe := ue.RanUe[anType]
-		ueContextInfo.AccessType = anType
-		ueContextInfo.LastActTime = ranUe.LastActTime
-		ueContextInfo.RatType = ue.RatType
-		ueContextInfo.SupportedFeatures = ranUe.SupportedFeatures
-		ueContextInfo.SupportVoPS = ranUe.SupportVoPS
-		ueContextInfo.SupportVoPSn3gpp = ranUe.SupportVoPSn3gpp
+		ueContextInfo.SetAccessType(anType)
+		if ranUe != nil {
+			if ranUe.LastActTime != nil {
+				ueContextInfo.SetLastActTime(*ranUe.LastActTime)
+			}
+			ueContextInfo.SetSupportedFeatures(ranUe.SupportedFeatures)
+			ueContextInfo.SetSupportVoPS(ranUe.SupportVoPS)
+			ueContextInfo.SetSupportVoPSn3gpp(ranUe.SupportVoPSn3gpp)
+		}
+		ueContextInfo.SetRatType(ue.RatType)
 	}
 
 	return ueContextInfo, nil
