@@ -9,21 +9,43 @@ package message
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 
-	"github.com/5GC-DEV/nas-cdac"
-	"github.com/5GC-DEV/nas-cdac/nasConvert"
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/nas-cdac/nasType"
-	"github.com/5GC-DEV/openapi-cdac/models"
-	"github.com/mitchellh/mapstructure"
+	"github.com/5GC-DEV/nas-cdac/v2"
+	"github.com/5GC-DEV/nas-cdac/v2/nasConvert"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/nas-cdac/v2/nasType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/nas/nas_security"
 )
 
-func BuildDLNASTransport(ue *context.AmfUe, payloadContainerType uint8, nasPdu []byte,
-	pduSessionId uint8, cause *uint8, backoffTimerUint *uint8, backoffTimer uint8,
+func ExtractAv5gAka(authCtx *models.UEAuthenticationCtx) (*models.Av5gAka, error) {
+	if authCtx == nil {
+		return nil, fmt.Errorf("ue authentication context is nil")
+	}
+
+	if authCtx.Var5gAuthData.Av5gAka != nil {
+		return authCtx.Var5gAuthData.Av5gAka, nil
+	}
+
+	// Keep compatibility with older payload shapes that were decoded into maps.
+	var av5gAka models.Av5gAka
+	if err := mapstructure.Decode(authCtx.Var5gAuthData, &av5gAka); err != nil {
+		return nil, fmt.Errorf("Var5gAuthData Convert Type Error: %w", err)
+	}
+	if av5gAka.Rand == "" || av5gAka.Autn == "" {
+		return nil, fmt.Errorf("5gAuthData does not contain a 5G AKA vector")
+	}
+
+	return &av5gAka, nil
+}
+
+func BuildDLNASTransport(ue *context.AmfUe, anType models.AccessType, payloadContainerType uint8,
+	nasPdu []byte, pduSessionId uint8, cause *uint8, backoffTimerUint *uint8, backoffTimer uint8,
 ) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GmmMessage = nas.NewGmmMessage()
@@ -56,16 +78,16 @@ func BuildDLNASTransport(ue *context.AmfUe, payloadContainerType uint8, nasPdu [
 		dLNASTransport.BackoffTimerValue = new(nasType.BackoffTimerValue)
 		dLNASTransport.BackoffTimerValue.SetIei(nasMessage.DLNASTransportBackoffTimerValueType)
 		dLNASTransport.BackoffTimerValue.SetLen(1)
-		dLNASTransport.SetUnitTimerValue(*backoffTimerUint)
-		dLNASTransport.SetTimerValue(backoffTimer)
+		dLNASTransport.BackoffTimerValue.SetUnitTimerValue(*backoffTimerUint)
+		dLNASTransport.BackoffTimerValue.SetTimerValue(backoffTimer)
 	}
 
 	m.DLNASTransport = dLNASTransport
 
-	return nas_security.Encode(ue, m)
+	return nas_security.Encode(ue, m, anType)
 }
 
-func BuildNotification(ue *context.AmfUe, accessType models.AccessType) ([]byte, error) {
+func BuildNotification(ue *context.AmfUe, anType models.AccessType) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GmmMessage = nas.NewGmmMessage()
 	m.GmmHeader.SetMessageType(nas.MsgTypeNotification)
@@ -79,15 +101,18 @@ func BuildNotification(ue *context.AmfUe, accessType models.AccessType) ([]byte,
 	notification.SetSecurityHeaderType(nas.SecurityHeaderTypePlainNas)
 	notification.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSMobilityManagementMessage)
 	notification.SetMessageType(nas.MsgTypeNotification)
-	if accessType == models.AccessType__3_GPP_ACCESS {
+	switch anType {
+	case models.ACCESSTYPE__3_GPP_ACCESS:
 		notification.SetAccessType(nasMessage.AccessType3GPP)
-	} else {
+	case models.ACCESSTYPE_NON_3_GPP_ACCESS:
 		notification.SetAccessType(nasMessage.AccessTypeNon3GPP)
+	default:
+		logger.GmmLog.Errorf("invalid access network type: %s", anType)
 	}
 
 	m.Notification = notification
 
-	return nas_security.Encode(ue, m)
+	return nas_security.Encode(ue, m, anType)
 }
 
 func BuildIdentityRequest(typeOfIdentity uint8) ([]byte, error) {
@@ -122,12 +147,12 @@ func BuildAuthenticationRequest(ue *context.AmfUe) ([]byte, error) {
 	authenticationRequest.SetABBAContents(ue.ABBA)
 
 	switch ue.AuthenticationCtx.AuthType {
-	case models.AuthType__5_G_AKA:
-		var tmpArray [16]byte
-		var av5gAka models.Av5gAka
-
-		if err := mapstructure.Decode(ue.AuthenticationCtx.Var5gAuthData, &av5gAka); err != nil {
-			logger.GmmLog.Error("Var5gAuthData Convert Type Error")
+	case models.AUTHTYPE__5_G_AKA:
+		const authParamLen = 16
+		var tmpArray [authParamLen]byte
+		av5gAka, err := ExtractAv5gAka(ue.AuthenticationCtx)
+		if err != nil {
+			logger.GmmLog.Error(err.Error())
 			return nil, err
 		}
 
@@ -135,21 +160,29 @@ func BuildAuthenticationRequest(ue *context.AmfUe) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(rand) != len(tmpArray) {
+			return nil, fmt.Errorf("decoded RAND must be %d bytes, got %d", len(tmpArray), len(rand))
+		}
 		authenticationRequest.AuthenticationParameterRAND = nasType.NewAuthenticationParameterRAND(nasMessage.AuthenticationRequestAuthenticationParameterRANDType)
-		copy(tmpArray[:], rand[0:16])
+		copy(tmpArray[:], rand)
 		authenticationRequest.SetRANDValue(tmpArray)
 
 		autn, err := hex.DecodeString(av5gAka.Autn)
 		if err != nil {
 			return nil, err
 		}
+		if len(autn) != len(tmpArray) {
+			return nil, fmt.Errorf("decoded AUTN must be %d bytes, got %d", len(tmpArray), len(autn))
+		}
 		authenticationRequest.AuthenticationParameterAUTN = nasType.NewAuthenticationParameterAUTN(nasMessage.AuthenticationRequestAuthenticationParameterAUTNType)
-		authenticationRequest.AuthenticationParameterAUTN.SetLen(uint8(len(autn)))
-		copy(tmpArray[:], autn[0:16])
+		authenticationRequest.AuthenticationParameterAUTN.SetLen(uint8(len(tmpArray)))
+		copy(tmpArray[:], autn)
 		authenticationRequest.SetAUTN(tmpArray)
-	case models.AuthType_EAP_AKA_PRIME:
-		eapMsg := ue.AuthenticationCtx.Var5gAuthData.(string)
-		rawEapMsg, err := base64.StdEncoding.DecodeString(eapMsg)
+	case models.AUTHTYPE_EAP_AKA_PRIME:
+		if ue.AuthenticationCtx == nil || ue.AuthenticationCtx.Var5gAuthData.String == nil {
+			return nil, fmt.Errorf("5gAuthData does not contain an EAP-AKA' payload")
+		}
+		rawEapMsg, err := base64.StdEncoding.DecodeString(*ue.AuthenticationCtx.GetVar5gAuthData().String)
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +196,7 @@ func BuildAuthenticationRequest(ue *context.AmfUe) ([]byte, error) {
 	return m.PlainNasEncode()
 }
 
-func BuildServiceAccept(ue *context.AmfUe, pDUSessionStatus *[16]bool,
+func BuildServiceAccept(ue *context.AmfUe, anType models.AccessType, pDUSessionStatus *[16]bool,
 	reactivationResult *[16]bool, errPduSessionId, errCause []uint8,
 ) ([]byte, error) {
 	m := nas.NewMessage()
@@ -201,7 +234,7 @@ func BuildServiceAccept(ue *context.AmfUe, pDUSessionStatus *[16]bool,
 	}
 	m.ServiceAccept = serviceAccept
 
-	return nas_security.Encode(ue, m)
+	return nas_security.Encode(ue, m, anType)
 }
 
 func BuildAuthenticationReject(ue *context.AmfUe, eapMsg string) ([]byte, error) {
@@ -318,7 +351,7 @@ func BuildRegistrationReject(ue *context.AmfUe, cause5GMM uint8, eapMessage stri
 }
 
 // TS 24.501 8.2.25
-func BuildSecurityModeCommand(ue *context.AmfUe, eapSuccess bool, eapMessage string) ([]byte, error) {
+func BuildSecurityModeCommand(ue *context.AmfUe, anType models.AccessType, eapSuccess bool, eapMessage string) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GmmMessage = nas.NewGmmMessage()
 	m.GmmHeader.SetMessageType(nas.MsgTypeSecurityModeCommand)
@@ -342,7 +375,7 @@ func BuildSecurityModeCommand(ue *context.AmfUe, eapSuccess bool, eapMessage str
 	securityModeCommand.ReplayedUESecurityCapabilities.SetLen(ue.UESecurityCapability.GetLen())
 	securityModeCommand.ReplayedUESecurityCapabilities.Buffer = ue.UESecurityCapability.Buffer
 
-	if ue.Pei != "" {
+	if ue.GetPei() != "" {
 		securityModeCommand.IMEISVRequest = nasType.NewIMEISVRequest(nasMessage.SecurityModeCommandIMEISVRequestType)
 		securityModeCommand.SetIMEISVRequestValue(nasMessage.IMEISVNotRequested)
 	} else {
@@ -358,8 +391,8 @@ func BuildSecurityModeCommand(ue *context.AmfUe, eapSuccess bool, eapMessage str
 		securityModeCommand.SetRINMR(0)
 	}
 
-	if ue.RegistrationType5GS == nasMessage.RegistrationType5GSPeriodicRegistrationUpdating ||
-		ue.RegistrationType5GS == nasMessage.RegistrationType5GSMobilityRegistrationUpdating {
+	if ue.GetRegistrationType5GS() == nasMessage.RegistrationType5GSPeriodicRegistrationUpdating ||
+		ue.GetRegistrationType5GS() == nasMessage.RegistrationType5GSMobilityRegistrationUpdating {
 		securityModeCommand.SetHDP(1)
 	} else {
 		securityModeCommand.SetHDP(0)
@@ -383,7 +416,7 @@ func BuildSecurityModeCommand(ue *context.AmfUe, eapSuccess bool, eapMessage str
 
 	ue.SecurityContextAvailable = true
 	m.SecurityModeCommand = securityModeCommand
-	payload, err := nas_security.Encode(ue, m)
+	payload, err := nas_security.Encode(ue, m, anType)
 	if err != nil {
 		ue.SecurityContextAvailable = false
 		return nil, err
@@ -426,7 +459,16 @@ func BuildDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrat
 			ProtocolDiscriminator: nasMessage.Epd5GSMobilityManagementMessage,
 			SecurityHeaderType:    nas.SecurityHeaderTypeIntegrityProtectedAndCiphered,
 		}
-		return nas_security.Encode(ue.AmfUe, m)
+		var anType models.AccessType
+		switch accessType {
+		case nasMessage.AccessType3GPP:
+			anType = models.ACCESSTYPE__3_GPP_ACCESS
+		case nasMessage.AccessTypeNon3GPP:
+			anType = models.ACCESSTYPE_NON_3_GPP_ACCESS
+		default:
+			logger.GmmLog.Errorf("invalid access network type: %d", accessType)
+		}
+		return nas_security.Encode(ue.AmfUe, m, anType)
 	}
 	return m.PlainNasEncode()
 }
@@ -471,22 +513,22 @@ func BuildRegistrationAccept(
 
 	registrationAccept.RegistrationResult5GS.SetLen(1)
 	registrationResult := uint8(0)
-	if anType == models.AccessType__3_GPP_ACCESS {
+	if anType == models.ACCESSTYPE__3_GPP_ACCESS {
 		registrationResult |= nasMessage.AccessType3GPP
-		if ue.State[models.AccessType_NON_3_GPP_ACCESS].Is(context.Registered) {
+		if ue.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Is(context.Registered) {
 			registrationResult |= nasMessage.AccessTypeNon3GPP
 		}
 	} else {
 		registrationResult |= nasMessage.AccessTypeNon3GPP
-		if ue.State[models.AccessType__3_GPP_ACCESS].Is(context.Registered) {
+		if ue.State[models.ACCESSTYPE__3_GPP_ACCESS].Is(context.Registered) {
 			registrationResult |= nasMessage.AccessType3GPP
 		}
 	}
 	registrationAccept.SetRegistrationResultValue5GS(registrationResult)
 	// TODO: set smsAllowed value of RegistrationResult5GS if need
 
-	if ue.Guti != "" {
-		gutiNas := nasConvert.GutiToNas(ue.Guti)
+	if ue.GetGuti() != "" {
+		gutiNas := nasConvert.GutiToNas(ue.GetGuti())
 		registrationAccept.GUTI5G = &gutiNas
 		registrationAccept.GUTI5G.SetIei(nasMessage.RegistrationAcceptGUTI5GType)
 	}
@@ -513,7 +555,7 @@ func BuildRegistrationAccept(
 		registrationAccept.AllowedNSSAI = nasType.NewAllowedNSSAI(nasMessage.RegistrationAcceptAllowedNSSAIType)
 		var buf []uint8
 		for _, allowedSnssai := range ue.AllowedNssai[anType] {
-			buf = append(buf, nasConvert.SnssaiToNas(*allowedSnssai.AllowedSnssai)...)
+			buf = append(buf, nasConvert.SnssaiToNas(allowedSnssai.AllowedSnssai)...)
 		}
 		registrationAccept.AllowedNSSAI.SetLen(uint8(len(buf)))
 		registrationAccept.AllowedNSSAI.SetSNSSAIValue(buf)
@@ -596,7 +638,7 @@ func BuildRegistrationAccept(
 	if factory.AmfConfig.Configuration.Get5gsNwFeatSuppEnable() {
 		registrationAccept.NetworkFeatureSupport5GS = nasType.NewNetworkFeatureSupport5GS(nasMessage.RegistrationAcceptNetworkFeatureSupport5GSType)
 		registrationAccept.NetworkFeatureSupport5GS.SetLen(2)
-		if anType == models.AccessType__3_GPP_ACCESS {
+		if anType == models.ACCESSTYPE__3_GPP_ACCESS {
 			registrationAccept.SetIMSVoPS3GPP(factory.AmfConfig.Configuration.Get5gsNwFeatSuppImsVoPS())
 		} else {
 			registrationAccept.SetIMSVoPSN3GPP(factory.AmfConfig.Configuration.Get5gsNwFeatSuppImsVoPS())
@@ -647,7 +689,7 @@ func BuildRegistrationAccept(
 		ue.NetworkSlicingSubscriptionChanged = false // reset the value
 	}
 
-	if anType == models.AccessType__3_GPP_ACCESS && ue.AmPolicyAssociation != nil &&
+	if anType == models.ACCESSTYPE__3_GPP_ACCESS && ue.AmPolicyAssociation != nil &&
 		ue.AmPolicyAssociation.ServAreaRes != nil {
 		registrationAccept.ServiceAreaList = nasType.NewServiceAreaList(nasMessage.RegistrationAcceptServiceAreaListType)
 		partialServiceAreaList := nasConvert.PartialServiceAreaListToNas(ue.PlmnId, *ue.AmPolicyAssociation.ServAreaRes)
@@ -656,14 +698,14 @@ func BuildRegistrationAccept(
 	}
 
 	// Temporary: commented this timer because UESIM is not supporting
-	/*if anType == models.AccessType__3_GPP_ACCESS && ue.T3512Value != 0 {
+	/*if anType == models.ACCESSTYPE__3_GPP_ACCESS && ue.T3512Value != 0 {
 		registrationAccept.T3512Value = nasType.NewT3512Value(nasMessage.RegistrationAcceptT3512ValueType)
 		registrationAccept.T3512Value.SetLen(1)
 		t3512 := nasConvert.GPRSTimer3ToNas(ue.T3512Value)
 		registrationAccept.T3512Value.Octet = t3512
 	}*/
 
-	if anType == models.AccessType_NON_3_GPP_ACCESS {
+	if anType == models.ACCESSTYPE_NON_3_GPP_ACCESS {
 		registrationAccept.Non3GppDeregistrationTimerValue = nasType.NewNon3GppDeregistrationTimerValue(nasMessage.RegistrationAcceptNon3GppDeregistrationTimerValueType)
 		registrationAccept.Non3GppDeregistrationTimerValue.SetLen(1)
 		timerValue := nasConvert.GPRSTimer2ToNas(ue.Non3gppDeregistrationTimerValue)
@@ -686,23 +728,7 @@ func BuildRegistrationAccept(
 
 	m.RegistrationAccept = registrationAccept
 
-	return nas_security.Encode(ue, m)
-}
-
-func BuildStatus5GMM(cause uint8) ([]byte, error) {
-	m := nas.NewMessage()
-	m.GmmMessage = nas.NewGmmMessage()
-	m.GmmHeader.SetMessageType(nas.MsgTypeStatus5GMM)
-
-	status5GMM := nasMessage.NewStatus5GMM(0)
-	status5GMM.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSMobilityManagementMessage)
-	status5GMM.SetSecurityHeaderType(nas.SecurityHeaderTypePlainNas)
-	status5GMM.SetMessageType(nas.MsgTypeStatus5GMM)
-	status5GMM.SetCauseValue(cause)
-
-	m.Status5GMM = status5GMM
-
-	return m.PlainNasEncode()
+	return nas_security.Encode(ue, m, anType)
 }
 
 func BuildConfigurationUpdateCommand(ue *context.AmfUe, anType models.AccessType,
@@ -728,8 +754,8 @@ func BuildConfigurationUpdateCommand(ue *context.AmfUe, anType models.AccessType
 		configurationUpdateCommand.NetworkSlicingIndication = networkSlicingIndication
 	}
 
-	if ue.Guti != "" {
-		gutiNas := nasConvert.GutiToNas(ue.Guti)
+	if ue.GetGuti() != "" {
+		gutiNas := nasConvert.GutiToNas(ue.GetGuti())
 		configurationUpdateCommand.GUTI5G = &gutiNas
 		configurationUpdateCommand.GUTI5G.SetIei(nasMessage.ConfigurationUpdateCommandGUTI5GType)
 	}
@@ -745,7 +771,7 @@ func BuildConfigurationUpdateCommand(ue *context.AmfUe, anType models.AccessType
 		configurationUpdateCommand.AllowedNSSAI = nasType.NewAllowedNSSAI(nasMessage.ConfigurationUpdateCommandAllowedNSSAIType)
 		var buf []uint8
 		for _, allowedSnssai := range ue.AllowedNssai[anType] {
-			buf = append(buf, nasConvert.SnssaiToNas(*allowedSnssai.AllowedSnssai)...)
+			buf = append(buf, nasConvert.SnssaiToNas(allowedSnssai.AllowedSnssai)...)
 		}
 		configurationUpdateCommand.AllowedNSSAI.SetLen(uint8(len(buf)))
 		configurationUpdateCommand.AllowedNSSAI.SetSNSSAIValue(buf)
@@ -755,7 +781,7 @@ func BuildConfigurationUpdateCommand(ue *context.AmfUe, anType models.AccessType
 		configurationUpdateCommand.ConfiguredNSSAI = nasType.NewConfiguredNSSAI(nasMessage.ConfigurationUpdateCommandConfiguredNSSAIType)
 		var buf []uint8
 		for _, snssai := range ue.ConfiguredNssai {
-			buf = append(buf, nasConvert.SnssaiToNas(*snssai.ConfiguredSnssai)...)
+			buf = append(buf, nasConvert.SnssaiToNas(snssai.ConfiguredSnssai)...)
 		}
 		configurationUpdateCommand.ConfiguredNSSAI.SetLen(uint8(len(buf)))
 		configurationUpdateCommand.ConfiguredNSSAI.SetSNSSAIValue(buf)
@@ -771,7 +797,7 @@ func BuildConfigurationUpdateCommand(ue *context.AmfUe, anType models.AccessType
 	}
 
 	// TODO: UniversalTimeAndLocalTimeZone
-	if anType == models.AccessType__3_GPP_ACCESS && ue.AmPolicyAssociation != nil &&
+	if anType == models.ACCESSTYPE__3_GPP_ACCESS && ue.AmPolicyAssociation != nil &&
 		ue.AmPolicyAssociation.ServAreaRes != nil {
 		configurationUpdateCommand.ServiceAreaList = nasType.NewServiceAreaList(nasMessage.ConfigurationUpdateCommandServiceAreaListType)
 		partialServiceAreaList := nasConvert.PartialServiceAreaListToNas(ue.PlmnId, *ue.AmPolicyAssociation.ServAreaRes)

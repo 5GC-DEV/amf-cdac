@@ -12,18 +12,18 @@ import (
 	"reflect"
 	"sync"
 
-	"github.com/5GC-DEV/nas-cdac"
-	"github.com/5GC-DEV/nas-cdac/nasConvert"
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/nas-cdac/security"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2"
+	"github.com/5GC-DEV/nas-cdac/v2/nasConvert"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/nas-cdac/v2/security"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 )
 
 var mutex sync.Mutex
 
-func Encode(ue *context.AmfUe, msg *nas.Message) ([]byte, error) {
+func Encode(ue *context.AmfUe, msg *nas.Message, accessType models.AccessType) ([]byte, error) {
 	if ue == nil {
 		return nil, fmt.Errorf("amfUe is nil")
 	}
@@ -63,7 +63,7 @@ func Encode(ue *context.AmfUe, msg *nas.Message) ([]byte, error) {
 		if needCiphering {
 			ue.NASLog.Debugf("encrypt NAS message (algorithm: %+v, DLCount: 0x%0x)", ue.CipheringAlg, ue.DLCount.Get())
 			ue.NASLog.Debugf("NAS ciphering key: %0x", ue.KnasEnc)
-			if err = security.NASEncrypt(ue.CipheringAlg, ue.KnasEnc, ue.DLCount.Get(), security.Bearer3GPP,
+			if err = security.NASEncrypt(ue.CipheringAlg, ue.KnasEnc, ue.DLCount.Get(), GetBearerType(accessType),
 				security.DirectionDownlink, payload); err != nil {
 				return nil, fmt.Errorf("encrypt error: %+v", err)
 			}
@@ -76,7 +76,7 @@ func Encode(ue *context.AmfUe, msg *nas.Message) ([]byte, error) {
 		ue.NASLog.Debugf("NAS integrity key: %0x", ue.KnasInt)
 		mutex.Lock()
 		defer mutex.Unlock()
-		mac32, err := security.NASMacCalculate(ue.IntegrityAlg, ue.KnasInt, ue.DLCount.Get(), security.Bearer3GPP,
+		mac32, err := security.NASMacCalculate(ue.IntegrityAlg, ue.KnasInt, ue.DLCount.Get(), GetBearerType(accessType),
 			security.DirectionDownlink, payload)
 		if err != nil {
 			return nil, fmt.Errorf("MAC calcuate error: %+v", err)
@@ -103,7 +103,7 @@ func StmsiToGuti(buf [7]byte) (guti string) {
 	amfID := hex.EncodeToString(buf[1:3])
 	tmsi5G := hex.EncodeToString(buf[3:])
 
-	guti = servedGuami.PlmnId.Mcc + servedGuami.PlmnId.Mnc + tmpReginID + amfID + tmsi5G
+	guti = servedGuami.PlmnId.GetMcc() + servedGuami.PlmnId.GetMnc() + tmpReginID + amfID + tmsi5G
 
 	return
 }
@@ -122,6 +122,10 @@ func FetchUeContextWithMobileIdentity(payload []byte) *context.AmfUe {
 	switch msg.SecurityHeaderType {
 	case nas.SecurityHeaderTypeIntegrityProtected:
 		logger.CommLog.Infoln("security header type: Integrity Protected")
+		if len(payload) < 7 {
+			logger.CommLog.Errorln("integrity protected NAS payload is too short")
+			return nil
+		}
 		p := payload[7:]
 		if err := msg.PlainNasDecode(&p); err != nil {
 			return nil
@@ -141,18 +145,37 @@ func FetchUeContextWithMobileIdentity(payload []byte) *context.AmfUe {
 	amfSelf := context.AMF_Self()
 	if msg.GmmHeader.GetMessageType() == nas.MsgTypeRegistrationRequest {
 		mobileIdentity5GSContents := msg.RegistrationRequest.GetMobileIdentity5GSContents()
+		if len(mobileIdentity5GSContents) == 0 {
+			logger.CommLog.Errorln("MobileIdentity5GSContents is empty in Registration Request")
+			return nil
+		}
 		if nasMessage.MobileIdentity5GSType5gGuti == nasConvert.GetTypeOfIdentity(mobileIdentity5GSContents[0]) {
 			guami, guti = nasConvert.GutiToString(mobileIdentity5GSContents)
 			logger.CommLog.Debugf("Guti received in Registration Request Message: %v", guti)
-			servedGuami := amfSelf.ServedGuamiList[0]
-			if reflect.DeepEqual(guami, servedGuami) {
-				logger.CommLog.Debugf("GUAMI matched")
-			} else {
-				logger.CommLog.Debugf("GUAMI mismatch")
+			if len(amfSelf.ServedGuamiList) == 0 {
+				logger.CommLog.Warnln("no served GUAMI configured; clearing GUTI")
 				guti = ""
+			} else {
+				guamiFound := false
+				for _, servedGuami := range amfSelf.ServedGuamiList {
+					if reflect.DeepEqual(guami, servedGuami) {
+						guamiFound = true
+						break
+					}
+				}
+				if guamiFound {
+					logger.CommLog.Debugln("GUAMI matched")
+				} else {
+					logger.CommLog.Debugln("GUAMI mismatch")
+					guti = ""
+				}
 			}
 		} else if nasMessage.MobileIdentity5GSTypeSuci == nasConvert.GetTypeOfIdentity(mobileIdentity5GSContents[0]) {
-			suci, _ := nasConvert.SuciToString(mobileIdentity5GSContents)
+			suci, _, err := nasConvert.SuciToString(mobileIdentity5GSContents)
+			if err != nil {
+				logger.CommLog.Warnf("failed to decode SUCI from Registration Request mobile identity: %+v", err)
+				return nil
+			}
 			// UeContext found based on SUCI which means context is exist in Network
 			// (AMF) but not present in UE. Hence, AMF clear the existing context
 			ue, _ = context.AMF_Self().AmfUeFindBySuci(suci)
@@ -170,6 +193,10 @@ func FetchUeContextWithMobileIdentity(payload []byte) *context.AmfUe {
 		}
 	} else if msg.GmmHeader.GetMessageType() == nas.MsgTypeDeregistrationRequestUEOriginatingDeregistration {
 		mobileIdentity5GSContents := msg.DeregistrationRequestUEOriginatingDeregistration.GetMobileIdentity5GSContents()
+		if len(mobileIdentity5GSContents) == 0 {
+			logger.CommLog.Errorln("MobileIdentity5GSContents is empty")
+			return nil
+		}
 		if nasMessage.MobileIdentity5GSType5gGuti == nasConvert.GetTypeOfIdentity(mobileIdentity5GSContents[0]) {
 			_, guti = nasConvert.GutiToString(mobileIdentity5GSContents)
 			logger.CommLog.Debugf("Guti received in Deregistraion Request Message: %v", guti)
@@ -286,10 +313,10 @@ func Decode(ue *context.AmfUe, accessType models.AccessType, payload []byte) (*n
 		ue.ULCount.SetSQN(sequenceNumber)
 
 		ue.NASLog.Debugf("calculate NAS MAC (algorithm: %+v, ULCount: 0x%0x)", ue.IntegrityAlg, ue.ULCount.Get())
-		ue.NASLog.Debugf("NAS integrity key0x: %0x", ue.KnasInt)
+		ue.NASLog.Debugf("NAS integrity key: 0x%x", ue.KnasInt)
 		mutex.Lock()
 		defer mutex.Unlock()
-		mac32, err := security.NASMacCalculate(ue.IntegrityAlg, ue.KnasInt, ue.ULCount.Get(), security.Bearer3GPP,
+		mac32, err := security.NASMacCalculate(ue.IntegrityAlg, ue.KnasInt, ue.ULCount.Get(), GetBearerType(accessType),
 			security.DirectionUplink, payload)
 		if err != nil {
 			return nil, fmt.Errorf("MAC calcuate error: %+v", err)
@@ -307,7 +334,7 @@ func Decode(ue *context.AmfUe, accessType models.AccessType, payload []byte) (*n
 			ue.NASLog.Debugf("decrypt NAS message (algorithm: %+v, ULCount: 0x%0x)", ue.CipheringAlg, ue.ULCount.Get())
 			ue.NASLog.Debugf("NAS ciphering key: %0x", ue.KnasEnc)
 			// decrypt payload without sequence number (payload[1])
-			if err = security.NASEncrypt(ue.CipheringAlg, ue.KnasEnc, ue.ULCount.Get(), security.Bearer3GPP,
+			if err = security.NASEncrypt(ue.CipheringAlg, ue.KnasEnc, ue.ULCount.Get(), GetBearerType(accessType),
 				security.DirectionUplink, payload[1:]); err != nil {
 				return nil, fmt.Errorf("encrypt error: %+v", err)
 			}
@@ -345,5 +372,16 @@ func Decode(ue *context.AmfUe, accessType models.AccessType, payload []byte) (*n
 		}
 
 		return msg, err
+	}
+}
+
+func GetBearerType(accessType models.AccessType) uint8 {
+	switch accessType {
+	case models.ACCESSTYPE__3_GPP_ACCESS:
+		return security.Bearer3GPP
+	case models.ACCESSTYPE_NON_3_GPP_ACCESS:
+		return security.BearerNon3GPP
+	default:
+		return security.OnlyOneBearer
 	}
 }

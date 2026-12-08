@@ -7,7 +7,7 @@
 package ngapmsgtypes
 
 import (
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
 )
 
 var NgapMsg map[int64]string

@@ -11,11 +11,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
-	"github.com/5GC-DEV/ngap-cdac/ngapConvert"
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapConvert"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/mohae/deepcopy"
 	"github.com/omec-project/amf/logger"
 	"go.uber.org/zap"
@@ -55,8 +56,12 @@ type RanUe struct {
 	LastActTime       *time.Time `json:"-"`
 
 	/* Related Context*/
-	AmfUe *AmfUe `json:"-"`
-	Ran   *AmfRan
+	// AmfUe is cleared from other goroutines (Remove, DetachAmfUe) while the NGAP
+	// read loop is still dispatching messages for this RanUe, so it is guarded by
+	// amfUeMu and must be reached through GetAmfUe/SetAmfUe rather than directly.
+	AmfUe   *AmfUe `json:"-"`
+	amfUeMu sync.RWMutex
+	Ran     *AmfRan
 
 	/* Routing ID */
 	RoutingID string
@@ -92,22 +97,19 @@ func (ranUe *RanUe) Remove() error {
 	if ran == nil {
 		return fmt.Errorf("RanUe not found in Ran")
 	}
-	if ranUe.AmfUe != nil {
-		amfUe := ranUe.AmfUe
+	if amfUe := ranUe.GetAmfUe(); amfUe != nil {
+		amfUe.Mutex.Lock()
 		if amfUe.RanUe[ran.AnType] == ranUe {
-			ranUe.AmfUe.DetachRanUe(ran.AnType)
+			delete(amfUe.RanUe, ran.AnType)
 		}
-		ranUe.DetachAmfUe()
+		ranUe.DetachAmfUeIf(amfUe)
+		amfUe.Mutex.Unlock()
 	}
 
-	for index, ranUe1 := range ran.RanUeList {
-		if ranUe1 == ranUe {
-			ran.RanUeList = append(ran.RanUeList[:index], ran.RanUeList[index+1:]...)
-			break
-		}
-	}
+	ran.ranStateMu.Lock()
+	delete(ran.RanUeList, ranUe.RanUeNgapId)
+	ran.ranStateMu.Unlock()
 	self := AMF_Self()
-	self.RanUePool.Delete(ranUe.AmfUeNgapId)
 	if self.EnableDbStore {
 		if err := self.Drsm.ReleaseInt32ID(int32(ranUe.AmfUeNgapId)); err != nil {
 			logger.ContextLog.Errorf("error releasing UE: %v", err)
@@ -115,11 +117,62 @@ func (ranUe *RanUe) Remove() error {
 	} else {
 		amfUeNGAPIDGenerator.FreeID(ranUe.AmfUeNgapId)
 	}
+	self.RanUePool.Delete(ranUe.AmfUeNgapId)
 	return nil
 }
 
+// GetAmfUe returns the AmfUe this RanUe belongs to, or nil once the association has
+// been dropped. Callers must keep the returned pointer instead of re-reading the
+// field. Every re-read is a fresh chance to observe the nil that Remove writes, and
+// the NGAP read loop that reads it runs with no recover(), so one badly-timed re-read
+// ends the whole AMF process rather than one procedure.
+func (ranUe *RanUe) GetAmfUe() *AmfUe {
+	if ranUe == nil {
+		return nil
+	}
+
+	ranUe.amfUeMu.RLock()
+	defer ranUe.amfUeMu.RUnlock()
+
+	return ranUe.AmfUe
+}
+
+// SetAmfUe associates this RanUe with amfUe.
+func (ranUe *RanUe) SetAmfUe(amfUe *AmfUe) {
+	if ranUe == nil {
+		return
+	}
+
+	ranUe.amfUeMu.Lock()
+	defer ranUe.amfUeMu.Unlock()
+
+	ranUe.AmfUe = amfUe
+}
+
 func (ranUe *RanUe) DetachAmfUe() {
+	if ranUe == nil {
+		return
+	}
+
+	ranUe.amfUeMu.Lock()
+	defer ranUe.amfUeMu.Unlock()
+
 	ranUe.AmfUe = nil
+}
+
+// DetachAmfUeIf drops the association only while it still points at amfUe, so a
+// release that overlaps a re-attach to a different context cannot undo the newer one.
+func (ranUe *RanUe) DetachAmfUeIf(amfUe *AmfUe) {
+	if ranUe == nil {
+		return
+	}
+
+	ranUe.amfUeMu.Lock()
+	defer ranUe.amfUeMu.Unlock()
+
+	if ranUe.AmfUe == amfUe {
+		ranUe.AmfUe = nil
+	}
 }
 
 func (ranUe *RanUe) SwitchToRan(newRan *AmfRan, ranUeNgapId int64) error {
@@ -134,15 +187,14 @@ func (ranUe *RanUe) SwitchToRan(newRan *AmfRan, ranUeNgapId int64) error {
 	oldRan := ranUe.Ran
 
 	// remove ranUe from oldRan
-	for index, ranUe1 := range oldRan.RanUeList {
-		if ranUe1 == ranUe {
-			oldRan.RanUeList = append(oldRan.RanUeList[:index], oldRan.RanUeList[index+1:]...)
-			break
-		}
-	}
+	oldRan.ranStateMu.Lock()
+	delete(oldRan.RanUeList, ranUe.RanUeNgapId)
+	oldRan.ranStateMu.Unlock()
 
 	// add ranUe to newRan
-	newRan.RanUeList = append(newRan.RanUeList, ranUe)
+	newRan.ranStateMu.Lock()
+	newRan.RanUeList[ranUeNgapId] = ranUe
+	newRan.ranStateMu.Unlock()
 
 	// switch to newRan
 	ranUe.Ran = newRan
@@ -163,71 +215,75 @@ func (ranUe *RanUe) UpdateLocation(userLocationInformation *ngapType.UserLocatio
 	case ngapType.UserLocationInformationPresentUserLocationInformationEUTRA:
 		locationInfoEUTRA := userLocationInformation.UserLocationInformationEUTRA
 		if ranUe.Location.EutraLocation == nil {
-			ranUe.Location.EutraLocation = new(models.EutraLocation)
+			ranUe.Location.EutraLocation = models.NewEutraLocationWithDefaults()
 		}
 
 		tAI := locationInfoEUTRA.TAI
-		plmnID := ngapConvert.PlmnIdToModels(tAI.PLMNIdentity)
+		plmnID, err := ngapConvert.PlmnIdToModels(tAI.PLMNIdentity)
+		if err != nil {
+			ranUe.Log.Errorf("decode EUTRA TAI PLMN failed: %+v", err)
+			return
+		}
 		tac := hex.EncodeToString(tAI.TAC.Value)
 
-		if ranUe.Location.EutraLocation.Tai == nil {
-			ranUe.Location.EutraLocation.Tai = new(models.Tai)
-		}
-		ranUe.Location.EutraLocation.Tai.PlmnId = &plmnID
+		ranUe.Location.EutraLocation.Tai.PlmnId = plmnID
 		ranUe.Location.EutraLocation.Tai.Tac = tac
-		ranUe.Tai = *ranUe.Location.EutraLocation.Tai
+		ranUe.Tai = ranUe.Location.EutraLocation.Tai
 
 		eUTRACGI := locationInfoEUTRA.EUTRACGI
-		ePlmnID := ngapConvert.PlmnIdToModels(eUTRACGI.PLMNIdentity)
+		ePlmnID, err := ngapConvert.PlmnIdToModels(eUTRACGI.PLMNIdentity)
+		if err != nil {
+			ranUe.Log.Errorf("decode EUTRA CGI PLMN failed: %+v", err)
+			return
+		}
 		eutraCellID := ngapConvert.BitStringToHex(&eUTRACGI.EUTRACellIdentity.Value)
 
-		if ranUe.Location.EutraLocation.Ecgi == nil {
-			ranUe.Location.EutraLocation.Ecgi = new(models.Ecgi)
-		}
-		ranUe.Location.EutraLocation.Ecgi.PlmnId = &ePlmnID
+		ranUe.Location.EutraLocation.Ecgi.PlmnId = ePlmnID
 		ranUe.Location.EutraLocation.Ecgi.EutraCellId = eutraCellID
 		ranUe.Location.EutraLocation.UeLocationTimestamp = &curTime
 		if locationInfoEUTRA.TimeStamp != nil {
-			ranUe.Location.EutraLocation.AgeOfLocationInformation = ngapConvert.TimeStampToInt32(
-				locationInfoEUTRA.TimeStamp.Value)
+			ranUe.Location.EutraLocation.SetAgeOfLocationInformation(ngapConvert.TimeStampToInt32(
+				locationInfoEUTRA.TimeStamp.Value))
 		}
 		if ranUe.AmfUe != nil {
 			if ranUe.AmfUe.Tai != ranUe.Tai {
 				ranUe.AmfUe.LocationChanged = true
 			}
 			ranUe.AmfUe.Location = deepcopy.Copy(ranUe.Location).(models.UserLocation)
-			ranUe.AmfUe.Tai = deepcopy.Copy(*ranUe.AmfUe.Location.EutraLocation.Tai).(models.Tai)
+			ranUe.AmfUe.Tai = deepcopy.Copy(ranUe.AmfUe.Location.EutraLocation.Tai).(models.Tai)
 		}
 	case ngapType.UserLocationInformationPresentUserLocationInformationNR:
 		logger.ContextLog.Debugf("userlocinfo NR, RanUeNgapId: %d", ranUe.RanUeNgapId)
 		locationInfoNR := userLocationInformation.UserLocationInformationNR
 		if ranUe.Location.NrLocation == nil {
-			ranUe.Location.NrLocation = new(models.NrLocation)
+			ranUe.Location.NrLocation = models.NewNrLocationWithDefaults()
 		}
 
 		tAI := locationInfoNR.TAI
-		plmnID := ngapConvert.PlmnIdToModels(tAI.PLMNIdentity)
+		plmnID, err := ngapConvert.PlmnIdToModels(tAI.PLMNIdentity)
+		if err != nil {
+			ranUe.Log.Errorf("decode NR TAI PLMN failed: %+v", err)
+			return
+		}
 		tac := hex.EncodeToString(tAI.TAC.Value)
 
-		if ranUe.Location.NrLocation.Tai == nil {
-			ranUe.Location.NrLocation.Tai = new(models.Tai)
-		}
-		ranUe.Location.NrLocation.Tai.PlmnId = &plmnID
+		ranUe.Location.NrLocation.Tai.PlmnId = plmnID
 		ranUe.Location.NrLocation.Tai.Tac = tac
-		ranUe.Tai = deepcopy.Copy(*ranUe.Location.NrLocation.Tai).(models.Tai)
+		ranUe.AmfUe.Tai = deepcopy.Copy(ranUe.AmfUe.Location.EutraLocation.Tai).(models.Tai)
 		logger.ContextLog.Debugf("ranue Tai: %v, Ranuengapid: %d", ranUe.Tai, ranUe.RanUeNgapId)
 		nRCGI := locationInfoNR.NRCGI
-		nRPlmnID := ngapConvert.PlmnIdToModels(nRCGI.PLMNIdentity)
+		nRPlmnID, err := ngapConvert.PlmnIdToModels(nRCGI.PLMNIdentity)
+		if err != nil {
+			ranUe.Log.Errorf("decode NR CGI PLMN failed: %+v", err)
+			return
+		}
 		nRCellID := ngapConvert.BitStringToHex(&nRCGI.NRCellIdentity.Value)
 
-		if ranUe.Location.NrLocation.Ncgi == nil {
-			ranUe.Location.NrLocation.Ncgi = new(models.Ncgi)
-		}
-		ranUe.Location.NrLocation.Ncgi.PlmnId = &nRPlmnID
-		ranUe.Location.NrLocation.Ncgi.NrCellId = nRCellID
-		ranUe.Location.NrLocation.UeLocationTimestamp = &curTime
+		ranUe.Location.NrLocation.Ncgi.SetPlmnId(nRPlmnID)
+		ranUe.Location.NrLocation.Ncgi.SetNrCellId(nRCellID)
+		ranUe.Location.NrLocation.SetUeLocationTimestamp(curTime)
 		if locationInfoNR.TimeStamp != nil {
-			ranUe.Location.NrLocation.AgeOfLocationInformation = ngapConvert.TimeStampToInt32(locationInfoNR.TimeStamp.Value)
+			ranUe.Location.NrLocation.SetAgeOfLocationInformation(ngapConvert.TimeStampToInt32(locationInfoNR.TimeStamp.Value))
 		}
 		if ranUe.AmfUe != nil {
 			ranUe.AmfUe.Mutex.Lock()
@@ -236,39 +292,39 @@ func (ranUe *RanUe) UpdateLocation(userLocationInformation *ngapType.UserLocatio
 				ranUe.AmfUe.LocationChanged = true
 			}
 			ranUe.AmfUe.Location = deepcopy.Copy(ranUe.Location).(models.UserLocation)
-			ranUe.AmfUe.Tai = deepcopy.Copy(*ranUe.AmfUe.Location.NrLocation.Tai).(models.Tai)
+			ranUe.AmfUe.Tai = deepcopy.Copy(ranUe.AmfUe.Location.NrLocation.Tai).(models.Tai)
 			logger.ContextLog.Debugf("ranUe.AmfUe.Tai: %v, Ranuengapid: %d", ranUe.AmfUe.Tai, ranUe.RanUeNgapId)
 		}
 	case ngapType.UserLocationInformationPresentUserLocationInformationN3IWF:
 		locationInfoN3IWF := userLocationInformation.UserLocationInformationN3IWF
 		if ranUe.Location.N3gaLocation == nil {
-			ranUe.Location.N3gaLocation = new(models.N3gaLocation)
+			ranUe.Location.N3gaLocation = models.NewN3gaLocation()
 		}
 
-		ip := locationInfoN3IWF.IPAddress
-		port := locationInfoN3IWF.PortNumber
+		ipv4Addr, ipv6Addr := ngapConvert.IPAddressToString(locationInfoN3IWF.IPAddress)
 
-		ipv4Addr, ipv6Addr := ngapConvert.IPAddressToString(ip)
-
-		ranUe.Location.N3gaLocation.UeIpv4Addr = ipv4Addr
-		ranUe.Location.N3gaLocation.UeIpv6Addr = ipv6Addr
-		ranUe.Location.N3gaLocation.PortNumber = ngapConvert.PortNumberToInt(port)
+		ranUe.Location.N3gaLocation.UeIpv4Addr = nil
+		if ipv4Addr != "" {
+			ranUe.Location.N3gaLocation.SetUeIpv4Addr(ipv4Addr)
+		}
+		ranUe.Location.N3gaLocation.UeIpv6Addr = nil
+		if ipv6Addr != "" {
+			ranUe.Location.N3gaLocation.SetUeIpv6Addr(ipv6Addr)
+		}
+		ranUe.Location.N3gaLocation.SetPortNumber(ngapConvert.PortNumberToInt(locationInfoN3IWF.PortNumber))
 		// N3GPP TAI is operator-specific
 		// TODO: define N3GPP TAI
-		tmp, err := strconv.ParseUint(amfSelf.SupportTaiLists[0].Tac, 10, 32)
+		tmp, err := strconv.ParseUint(amfSelf.SupportTaiLists[0].GetTac(), 10, 32)
 		if err != nil {
 			logger.ContextLog.Errorf("error parsing TAC: %v", err)
 		}
 		tac := fmt.Sprintf("%06x", tmp)
-		ranUe.Location.N3gaLocation.N3gppTai = &models.Tai{
-			PlmnId: amfSelf.SupportTaiLists[0].PlmnId,
-			Tac:    tac,
-		}
-		ranUe.Tai = deepcopy.Copy(*ranUe.Location.N3gaLocation.N3gppTai).(models.Tai)
+		ranUe.Location.N3gaLocation.N3gppTai = models.NewTai(amfSelf.SupportTaiLists[0].GetPlmnId(), tac)
+		ranUe.Tai = deepcopy.Copy(ranUe.Location.N3gaLocation.GetN3gppTai()).(models.Tai)
 
 		if ranUe.AmfUe != nil {
 			ranUe.AmfUe.Location = deepcopy.Copy(ranUe.Location).(models.UserLocation)
-			ranUe.AmfUe.Tai = *ranUe.Location.N3gaLocation.N3gppTai
+			ranUe.AmfUe.Tai = ranUe.Location.N3gaLocation.GetN3gppTai()
 		}
 	case ngapType.UserLocationInformationPresentNothing:
 	}

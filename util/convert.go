@@ -11,29 +11,17 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/logger"
 )
 
-func SnssaiHexToModels(hexString string) (*models.Snssai, error) {
-	sst, err := strconv.ParseInt(hexString[:2], 16, 32)
-	if err != nil {
-		return nil, err
-	}
-	sNssai := models.Snssai{
-		Sst: int32(sst),
-		Sd:  hexString[2:],
-	}
-	return &sNssai, nil
-}
-
 func SnssaiModelsToHex(snssai models.Snssai) string {
-	sst := fmt.Sprintf("%02x", snssai.Sst)
-	return sst + snssai.Sd
+	sst := fmt.Sprintf("%02x", snssai.GetSst())
+	return sst + snssai.GetSd()
 }
 
-func SeperateAmfId(amfid string) (regionId, setId, ptrId string, err error) {
+func SeparateAmfId(amfid string) (regionId, setId, ptrId string, err error) {
 	if len(amfid) != 6 {
 		err = fmt.Errorf("len of amfId[%s] != 6", amfid)
 		return
@@ -52,10 +40,19 @@ func SeperateAmfId(amfid string) (regionId, setId, ptrId string, err error) {
 	return
 }
 
-func PlmnIdStringToModels(plmnId string) (plmnID models.PlmnId) {
+func PlmnIdStringToModels(plmnId string) (plmnID models.PlmnId, err error) {
+	if len(plmnId) < 5 || len(plmnId) > 6 {
+		return models.PlmnId{}, fmt.Errorf("invalid PLMN ID length %d", len(plmnId))
+	}
+	for _, digit := range plmnId {
+		if digit < '0' || digit > '9' {
+			return models.PlmnId{}, fmt.Errorf("invalid PLMN ID %q", plmnId)
+		}
+	}
+
 	plmnID.Mcc = plmnId[:3]
 	plmnID.Mnc = plmnId[3:]
-	return
+	return plmnID, nil
 }
 
 func TACConfigToModels(intString string) (hexString string) {
@@ -70,9 +67,9 @@ func TACConfigToModels(intString string) (hexString string) {
 
 func AnTypeToNas(anType models.AccessType) uint8 {
 	switch anType {
-	case models.AccessType__3_GPP_ACCESS:
+	case models.ACCESSTYPE__3_GPP_ACCESS:
 		return nasMessage.AccessType3GPP
-	case models.AccessType_NON_3_GPP_ACCESS:
+	case models.ACCESSTYPE_NON_3_GPP_ACCESS:
 		return nasMessage.AccessTypeNon3GPP
 	}
 

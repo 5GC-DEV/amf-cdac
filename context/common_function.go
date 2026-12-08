@@ -10,7 +10,7 @@ import (
 	"reflect"
 	"strconv"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/mohae/deepcopy"
 	"github.com/omec-project/amf/logger"
 )
@@ -64,16 +64,19 @@ func InSliceList(gnbslicelist [][]interface{}, amfslicelist [][]interface{}) boo
 }
 
 // Function for converting hexstring to octalbytes
-func ConvertHexToOctalbytes(hexstring string) []byte {
-	if len(hexstring)%2 != 0 {
+func ConvertHexToOctalbytes(hexstring *string) []byte {
+	if hexstring == nil {
+		fmt.Println("hexstring is nil")
+		return nil
+	}
+	if len(*hexstring)%2 != 0 {
 		fmt.Println("hexstring should have an even length")
 		return nil
 	}
 
 	var sdlistgnb []byte
-	for i := 0; i < len(hexstring); i += 2 {
-		hexPair := hexstring[i : i+2]
-
+	for i := 0; i < len(*hexstring); i += 2 {
+		hexPair := (*hexstring)[i : i+2]
 		// Convert hex pair to an integer
 		intValue, err := strconv.ParseInt(hexPair, 16, 64)
 		if err != nil {
@@ -99,10 +102,10 @@ func ConvertHexToOctalbytes(hexstring string) []byte {
 }
 
 func IsTaiEqual(servedTai models.Tai, targetTai models.Tai) bool {
-	if servedTai.PlmnId == nil || servedTai.Tac == "" {
+	if servedTai.Tac == "" {
 		return false
 	}
-	if targetTai.PlmnId == nil || targetTai.Tac == "" {
+	if targetTai.Tac == "" {
 		return false
 	}
 	return servedTai.PlmnId.Mcc == targetTai.PlmnId.Mcc && servedTai.PlmnId.Mnc == targetTai.PlmnId.Mnc && servedTai.Tac == targetTai.Tac
@@ -133,7 +136,7 @@ func AttachSourceUeTargetUe(sourceUe, targetUe *RanUe) {
 		logger.ContextLog.Error("AmfUe is Nil")
 		return
 	}
-	targetUe.AmfUe = amfUe
+	targetUe.SetAmfUe(amfUe)
 	targetUe.SourceUe = sourceUe
 	sourceUe.TargetUe = targetUe
 }

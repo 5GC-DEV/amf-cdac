@@ -8,21 +8,33 @@
 package ngap
 
 import (
+	ctxt "context"
+	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
-	"reflect"
 
-	"git.cs.nctu.edu.tw/calee/sctp"
-	"github.com/5GC-DEV/ngap-cdac"
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
+	"github.com/5GC-DEV/ngap-cdac/v2"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
+	"github.com/ishidawataru/sctp"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/metrics"
 	"github.com/omec-project/amf/msgtypes/ngapmsgtypes"
 	"github.com/omec-project/amf/protos/sdcoreAmfServer"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func DispatchLb(sctplbMsg *sdcoreAmfServer.SctplbMessage, Amf2RanMsgChan chan *sdcoreAmfServer.AmfMessage) {
+var tracer = otel.Tracer("amf/ngap")
+
+func DispatchLb(ctx ctxt.Context, sctplbMsg *sdcoreAmfServer.SctplbMessage, Amf2RanMsgChan chan *sdcoreAmfServer.AmfMessage) {
+	if sctplbMsg == nil {
+		logger.NgapLog.Errorln("dispatchLb received nil SCTP LB message")
+		return
+	}
+
 	logger.NgapLog.Infof("dispatchLb GnbId:%v GnbIp: %v %T", sctplbMsg.GnbId, sctplbMsg.GnbIpAddr, Amf2RanMsgChan)
 	var ran *context.AmfRan
 	amfSelf := context.AMF_Self()
@@ -38,12 +50,17 @@ func DispatchLb(sctplbMsg *sdcoreAmfServer.SctplbMessage, Amf2RanMsgChan chan *s
 		}
 	} else if sctplbMsg.GnbIpAddr != "" {
 		logger.NgapLog.Infoln("GnbIpAddress received but no GnbId")
-		ran = &context.AmfRan{}
+		ran = context.NewAmfRanDefault()
 		ran.SupportedTAList = context.NewSupportedTAIList()
 		ran.Amf2RanMsgChan = Amf2RanMsgChan
 		ran.Log = logger.NgapLog.With(logger.FieldRanAddr, sctplbMsg.GnbIpAddr)
 		ran.GnbIp = sctplbMsg.GnbIpAddr
 		logger.NgapLog.Infoln("dispatchLb, Create new Amf RAN with GnbIpAddress", sctplbMsg.GnbIpAddr)
+	}
+
+	if ran == nil {
+		logger.NgapLog.Errorln("dispatchLb could not resolve or create RAN context")
+		return
 	}
 
 	if len(sctplbMsg.Msg) == 0 {
@@ -59,6 +76,8 @@ func DispatchLb(sctplbMsg *sdcoreAmfServer.SctplbMessage, Amf2RanMsgChan chan *s
 		logger.NgapLog.Infoln("dispatchLb, decode Messgae error", sctplbMsg.GnbId)
 		return
 	}
+
+	metrics.SetNgapLastMessage()
 
 	ranUe, ngapId := FetchRanUeContext(ran, pdu)
 	if ngapId != nil {
@@ -82,8 +101,8 @@ func DispatchLb(sctplbMsg *sdcoreAmfServer.SctplbMessage, Amf2RanMsgChan chan *s
 				copy(rsp.Msg, sctplbMsg.Msg)
 				ran.Amf2RanMsgChan = Amf2RanMsgChan
 				ran.Amf2RanMsgChan <- rsp
-				if ranUe != nil && ranUe.AmfUe != nil {
-					ranUe.AmfUe.Remove()
+				if amfUe := ranUe.GetAmfUe(); amfUe != nil {
+					amfUe.Remove()
 				}
 				if ranUe != nil {
 					if err := ranUe.Remove(); err != nil {
@@ -98,29 +117,44 @@ func DispatchLb(sctplbMsg *sdcoreAmfServer.SctplbMessage, Amf2RanMsgChan chan *s
 	}
 
 	/* uecontext is found, submit the message to transaction queue*/
-	if ranUe != nil && ranUe.AmfUe != nil {
-		ranUe.AmfUe.SetEventChannel(NgapMsgHandler)
-		// ranUe.AmfUe.TxLog.Infoln("Uecontext found. queuing ngap message to uechannel")
-		ranUe.AmfUe.EventChannel.UpdateNgapHandler(NgapMsgHandler)
+	if amfUe := ranUe.GetAmfUe(); amfUe != nil {
+		amfUe.SetEventChannel(ctx, NgapMsgHandler)
+		// amfUe.TxLog.Infoln("Uecontext found. queuing ngap message to uechannel")
+		amfUe.EventChannel.UpdateNgapHandler(NgapMsgHandler)
 		ngapMsg := context.NgapMsg{
 			Ran:       ran,
 			NgapMsg:   pdu,
 			SctplbMsg: sctplbMsg,
 		}
 
-		ranUe.AmfUe.EventChannel.SubmitMessage(ngapMsg)
+		amfUe.EventChannel.SubmitMessage(ngapMsg)
 	} else {
-		go DispatchNgapMsg(ran, pdu, sctplbMsg)
+		go DispatchNgapMsg(ctx, ran, pdu, sctplbMsg)
 	}
 }
 
 func Dispatch(conn net.Conn, msg []byte) {
+	if conn == nil {
+		logger.NgapLog.Errorln("dispatch received nil connection")
+		return
+	}
+
 	var ran *context.AmfRan
 	amfSelf := context.AMF_Self()
 
+	ctx := ctxt.Background()
+
 	ran, ok := amfSelf.AmfRanFindByConn(conn)
 	if !ok {
-		logger.NgapLog.Infof("Create a new NG connection for: %s", conn.RemoteAddr().String())
+		if len(msg) == 0 {
+			// No existing RAN context for this connection: either the connection
+			// closed before any NGAP message arrived, or an SCTP notification
+			// already triggered ran.Remove(). Skip creating a transient context.
+			logger.NgapLog.Debugf("RAN context not found for closing connection[addr: %+v], nothing to remove",
+				conn.RemoteAddr())
+			return
+		}
+		logger.NgapLog.Infof("Create a new NG connection for: %+v", conn.RemoteAddr())
 		ran = amfSelf.NewAmfRan(conn)
 	}
 
@@ -136,45 +170,91 @@ func Dispatch(conn net.Conn, msg []byte) {
 		return
 	}
 
+	metrics.SetNgapLastMessage()
+
 	ranUe, _ := FetchRanUeContext(ran, pdu)
 
 	/* uecontext is found, submit the message to transaction queue*/
-	if ranUe != nil && ranUe.AmfUe != nil {
-		ranUe.AmfUe.SetEventChannel(NgapMsgHandler)
-		ranUe.AmfUe.TxLog.Infoln("Uecontext found. queuing ngap message to uechannel")
-		if ranUe.AmfUe.EventChannel == nil {
-			logger.NgapLog.Error("Eventchannel nil while dispatching the message")
-			return
-		} else {
-			ranUe.AmfUe.EventChannel.UpdateNgapHandler(NgapMsgHandler)
-		}
+	// One read of the association, used throughout. This runs on the connection's only
+	// reader goroutine, which has no recover(), so a re-read that lands after a release
+	// clears the pointer ends the process for every UE on every gNB, not just this one.
+	if amfUe := ranUe.GetAmfUe(); amfUe != nil {
+		amfUe.SetEventChannel(ctx, NgapMsgHandler)
+		amfUe.TxLog.Infoln("Uecontext found. queuing ngap message to uechannel")
+		amfUe.EventChannel.UpdateNgapHandler(NgapMsgHandler)
 		ngapMsg := context.NgapMsg{
 			Ran:       ran,
 			NgapMsg:   pdu,
 			SctplbMsg: nil,
 		}
-		if ranUe.Ran != nil {
-			if ranUe.Ran.GnbId == ran.GnbId {
-				ranUe.AmfUe.TxLog.Infoln("gnbid match")
-				ranUe.Ran.Conn = conn
-			} else {
-				ranUe.AmfUe.TxLog.Infoln("gnbid differ")
-				ranUe.AmfUe.TxLog.Infof("In case of Xn handover source RAN gNB id:%s, target RAN gNB id:%s", ranUe.Ran.GnbId, ran.GnbId)
-			}
+		if ranUe.Ran.GnbId == ran.GnbId {
+			amfUe.TxLog.Infoln("gnbid match")
+			ranUe.Ran.Conn = conn
 		} else {
-			ranUe.AmfUe.TxLog.Errorln("Amfran nil while dispatching the message ")
+			amfUe.TxLog.Infoln("gnbid differ")
+			amfUe.TxLog.Infof("In case of Xn handover source RAN gNB id:%s, target RAN gNB id:%s", ranUe.Ran.GnbId, ran.GnbId)
 		}
-		ranUe.AmfUe.EventChannel.SubmitMessage(ngapMsg)
+		amfUe.EventChannel.SubmitMessage(ngapMsg)
 	} else {
-		go DispatchNgapMsg(ran, pdu, nil)
+		go DispatchNgapMsg(ctx, ran, pdu, nil)
 	}
 }
 
 func NgapMsgHandler(ue *context.AmfUe, msg context.NgapMsg) {
-	DispatchNgapMsg(msg.Ran, msg.NgapMsg, msg.SctplbMsg)
+	DispatchNgapMsg(ctxt.Background(), msg.Ran, msg.NgapMsg, msg.SctplbMsg)
 }
 
-func DispatchNgapMsg(ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdcoreAmfServer.SctplbMessage) {
+func DispatchNgapMsg(ctx ctxt.Context, ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdcoreAmfServer.SctplbMessage) {
+	if ran == nil {
+		logger.NgapLog.Errorln("DispatchNgapMsg called with nil RAN")
+		return
+	}
+
+	if pdu == nil {
+		ran.Log.Errorln("DispatchNgapMsg received nil NGAP PDU")
+		return
+	}
+
+	var code int64
+	switch pdu.Present {
+	case ngapType.NGAPPDUPresentInitiatingMessage:
+		if pdu.InitiatingMessage != nil {
+			code = pdu.InitiatingMessage.ProcedureCode.Value
+		}
+	case ngapType.NGAPPDUPresentSuccessfulOutcome:
+		if pdu.SuccessfulOutcome != nil {
+			code = pdu.SuccessfulOutcome.ProcedureCode.Value
+		}
+	case ngapType.NGAPPDUPresentUnsuccessfulOutcome:
+		if pdu.UnsuccessfulOutcome != nil {
+			code = pdu.UnsuccessfulOutcome.ProcedureCode.Value
+		}
+	}
+	procName := ngapType.ProcedureName(code)
+
+	peer := "unknown"
+	if ran.Conn != nil {
+		if addr := ran.Conn.RemoteAddr(); addr != nil {
+			peer = addr.String()
+		}
+	}
+
+	if procName == "" {
+		procName = fmt.Sprintf("UnknownProcedureCode_%d", code)
+		logger.AppLog.Warnf("Encountered unknown NGAP procedure code: %d from RAN: %s", code, peer)
+	}
+
+	spanName := fmt.Sprintf("AMF NGAP %s", procName)
+	ctx, span := tracer.Start(ctx, spanName,
+		trace.WithAttributes(
+			attribute.String("net.peer", peer),
+			attribute.String("ngap.pdu_present", fmt.Sprintf("%d", pdu.Present)),
+			attribute.String("ngap.procedureCode", procName),
+		),
+		trace.WithSpanKind(trace.SpanKindServer),
+	)
+	defer span.End()
+
 	switch pdu.Present {
 	case ngapType.NGAPPDUPresentInitiatingMessage:
 		initiatingMessage := pdu.InitiatingMessage
@@ -192,17 +272,17 @@ func DispatchNgapMsg(ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdco
 		case ngapType.ProcedureCodeNGSetup:
 			HandleNGSetupRequest(ran, pdu)
 		case ngapType.ProcedureCodeInitialUEMessage:
-			HandleInitialUEMessage(ran, pdu, sctplbMsg)
+			HandleInitialUEMessage(ctx, ran, pdu, sctplbMsg)
 		case ngapType.ProcedureCodeUplinkNASTransport:
-			HandleUplinkNasTransport(ran, pdu)
+			HandleUplinkNasTransport(ctx, ran, pdu)
 		case ngapType.ProcedureCodeNGReset:
 			HandleNGReset(ran, pdu)
 		case ngapType.ProcedureCodeHandoverCancel:
-			HandleHandoverCancel(ran, pdu)
+			HandleHandoverCancel(ctx, ran, pdu)
 		case ngapType.ProcedureCodeUEContextReleaseRequest:
-			HandleUEContextReleaseRequest(ran, pdu)
+			HandleUEContextReleaseRequest(ctx, ran, pdu)
 		case ngapType.ProcedureCodeNASNonDeliveryIndication:
-			HandleNasNonDeliveryIndication(ran, pdu)
+			HandleNasNonDeliveryIndication(ctx, ran, pdu)
 		case ngapType.ProcedureCodeLocationReportingFailureIndication:
 			HandleLocationReportingFailureIndication(ran, pdu)
 		case ngapType.ProcedureCodeErrorIndication:
@@ -210,17 +290,17 @@ func DispatchNgapMsg(ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdco
 		case ngapType.ProcedureCodeUERadioCapabilityInfoIndication:
 			HandleUERadioCapabilityInfoIndication(ran, pdu)
 		case ngapType.ProcedureCodeHandoverNotification:
-			HandleHandoverNotify(ran, pdu)
+			HandleHandoverNotify(ctx, ran, pdu)
 		case ngapType.ProcedureCodeHandoverPreparation:
-			HandleHandoverRequired(ran, pdu)
+			HandleHandoverRequired(ctx, ran, pdu)
 		case ngapType.ProcedureCodeRANConfigurationUpdate:
 			HandleRanConfigurationUpdate(ran, pdu)
 		case ngapType.ProcedureCodeRRCInactiveTransitionReport:
 			HandleRRCInactiveTransitionReport(ran, pdu)
 		case ngapType.ProcedureCodePDUSessionResourceNotify:
-			HandlePDUSessionResourceNotify(ran, pdu)
+			HandlePDUSessionResourceNotify(ctx, ran, pdu)
 		case ngapType.ProcedureCodePathSwitchRequest:
-			HandlePathSwitchRequest(ran, pdu)
+			HandlePathSwitchRequest(ctx, ran, pdu)
 		case ngapType.ProcedureCodeLocationReport:
 			HandleLocationReport(ran, pdu)
 		case ngapType.ProcedureCodeUplinkUEAssociatedNRPPaTransport:
@@ -228,7 +308,7 @@ func DispatchNgapMsg(ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdco
 		case ngapType.ProcedureCodeUplinkRANConfigurationTransfer:
 			HandleUplinkRanConfigurationTransfer(ran, pdu)
 		case ngapType.ProcedureCodePDUSessionResourceModifyIndication:
-			HandlePDUSessionResourceModifyIndication(ran, pdu)
+			HandlePDUSessionResourceModifyIndication(ctx, ran, pdu)
 		case ngapType.ProcedureCodeCellTrafficTrace:
 			HandleCellTrafficTrace(ran, pdu)
 		case ngapType.ProcedureCodeUplinkRANStatusTransfer:
@@ -253,23 +333,23 @@ func DispatchNgapMsg(ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdco
 		case ngapType.ProcedureCodeNGReset:
 			HandleNGResetAcknowledge(ran, pdu)
 		case ngapType.ProcedureCodeUEContextRelease:
-			HandleUEContextReleaseComplete(ran, pdu)
+			HandleUEContextReleaseComplete(ctx, ran, pdu)
 		case ngapType.ProcedureCodePDUSessionResourceRelease:
-			HandlePDUSessionResourceReleaseResponse(ran, pdu)
+			HandlePDUSessionResourceReleaseResponse(ctx, ran, pdu)
 		case ngapType.ProcedureCodeUERadioCapabilityCheck:
 			HandleUERadioCapabilityCheckResponse(ran, pdu)
 		case ngapType.ProcedureCodeAMFConfigurationUpdate:
 			HandleAMFconfigurationUpdateAcknowledge(ran, pdu)
 		case ngapType.ProcedureCodeInitialContextSetup:
-			HandleInitialContextSetupResponse(ran, pdu)
+			HandleInitialContextSetupResponse(ctx, ran, pdu)
 		case ngapType.ProcedureCodeUEContextModification:
 			HandleUEContextModificationResponse(ran, pdu)
 		case ngapType.ProcedureCodePDUSessionResourceSetup:
-			HandlePDUSessionResourceSetupResponse(ran, pdu)
+			HandlePDUSessionResourceSetupResponse(ctx, ran, pdu)
 		case ngapType.ProcedureCodePDUSessionResourceModify:
-			HandlePDUSessionResourceModifyResponse(ran, pdu)
+			HandlePDUSessionResourceModifyResponse(ctx, ran, pdu)
 		case ngapType.ProcedureCodeHandoverResourceAllocation:
-			HandleHandoverRequestAcknowledge(ran, pdu)
+			HandleHandoverRequestAcknowledge(ctx, ran, pdu)
 		default:
 			ran.Log.Warnf("Not implemented(choice: %d, procedureCode: %d)", pdu.Present, successfulOutcome.ProcedureCode.Value)
 		}
@@ -288,21 +368,26 @@ func DispatchNgapMsg(ran *context.AmfRan, pdu *ngapType.NGAPPDU, sctplbMsg *sdco
 		case ngapType.ProcedureCodeAMFConfigurationUpdate:
 			HandleAMFconfigurationUpdateFailure(ran, pdu)
 		case ngapType.ProcedureCodeInitialContextSetup:
-			HandleInitialContextSetupFailure(ran, pdu)
+			HandleInitialContextSetupFailure(ctx, ran, pdu)
 		case ngapType.ProcedureCodeUEContextModification:
 			HandleUEContextModificationFailure(ran, pdu)
 		case ngapType.ProcedureCodeHandoverResourceAllocation:
-			HandleHandoverFailure(ran, pdu)
+			HandleHandoverFailure(ctx, ran, pdu)
 		default:
 			ran.Log.Warnf("Not implemented(choice: %d, procedureCode: %d)", pdu.Present, unsuccessfulOutcome.ProcedureCode.Value)
 		}
 	}
 }
 
-func HandleSCTPNotification(conn net.Conn, notification sctp.Notification) {
-	amfSelf := context.AMF_Self()
+func HandleSCTPNotification(conn net.Conn, notificationData []byte) {
+	if conn == nil {
+		logger.NgapLog.Infof("handle global SCTP notification")
+		handleGlobalSCTPNotification(notificationData)
+		return
+	}
 
-	logger.NgapLog.Infof("Handle SCTP Notification[addr: %+v]", conn.RemoteAddr())
+	amfSelf := context.AMF_Self()
+	logger.NgapLog.Infof("handle SCTP Notification[addr: %+v]", conn.RemoteAddr())
 
 	ran, ok := amfSelf.AmfRanFindByConn(conn)
 	if !ok {
@@ -311,38 +396,110 @@ func HandleSCTPNotification(conn net.Conn, notification sctp.Notification) {
 		return
 	}
 
-	// Removing Stale Connections in AmfRanPool
-	amfSelf.AmfRanPool.Range(func(key, value interface{}) bool {
+	// Clean up stale connections in AmfRanPool
+	amfSelf.AmfRanPool.Range(func(key, value any) bool {
 		amfRan := value.(*context.AmfRan)
-
-		conn := amfRan.Conn.(*sctp.SCTPConn)
-		errorConn := sctp.NewSCTPConn(-1, nil)
-		if reflect.DeepEqual(conn, errorConn) {
+		if amfRan.Conn == nil {
 			amfRan.Remove()
-			ran.Log.Infoln("removed stale entry in AmfRan pool")
+			ran.Log.Infoln("removed RAN with nil connection from AmfRan pool")
 		}
 		return true
 	})
 
-	switch notification.Type() {
+	// NotificationHeader = Type (2 bytes) + Flags (2 bytes) + Length (4 bytes) = 8 bytes
+	if len(notificationData) < 8 {
+		ran.Log.Warnf("notification data too short: %d bytes", len(notificationData))
+		return
+	}
+
+	// Parse notification header using LittleEndian (host byte order)
+	notificationType := sctp.SCTPNotificationType(binary.LittleEndian.Uint16(notificationData[0:2]))
+	notificationFlags := binary.LittleEndian.Uint16(notificationData[2:4])
+	notificationLength := binary.LittleEndian.Uint32(notificationData[4:8])
+
+	ran.Log.Debugf("processing notification - Type: %d, Flags: %d, Length: %d",
+		notificationType, notificationFlags, notificationLength)
+
+	// Validate notification length matches actual data
+	if uint32(len(notificationData)) < notificationLength {
+		ran.Log.Warnf("notification data length mismatch: got %d bytes, expected %d",
+			len(notificationData), notificationLength)
+		return
+	}
+
+	switch notificationType {
 	case sctp.SCTP_ASSOC_CHANGE:
 		ran.Log.Infoln("SCTP_ASSOC_CHANGE notification")
-		event := notification.(*sctp.SCTPAssocChangeEvent)
-		switch event.State() {
+		// SCTP Association Change Notification Structure:
+		// notificationData = Type (2 bytes) + Flags (2 bytes) + Length (4 bytes) +
+		// State (2 bytes) + Error (2 bytes) + outboundStreams (2 bytes) +
+		// InboundStreams (2 bytes) + AssocID (4 bytes) = 20 bytes
+		if len(notificationData) < 20 {
+			ran.Log.Warnf("SCTP_ASSOC_CHANGE notification data too short: got %d bytes, need minimum 20",
+				len(notificationData))
+			return
+		}
+		state := sctp.SCTPState(binary.LittleEndian.Uint16(notificationData[8:10]))
+		errorSctp := binary.LittleEndian.Uint16(notificationData[10:12])
+		outboundStreams := binary.LittleEndian.Uint16(notificationData[12:14])
+		inboundStreams := binary.LittleEndian.Uint16(notificationData[14:16])
+		assocID := binary.LittleEndian.Uint32(notificationData[16:20])
+
+		ran.Log.Debugf("association change - State: %v, Error: %d, Out: %d, In: %d, AssocID: %d",
+			state, errorSctp, outboundStreams, inboundStreams, assocID)
+
+		switch state {
 		case sctp.SCTP_COMM_LOST:
 			ran.Log.Infoln("SCTP state is SCTP_COMM_LOST, close the connection")
 			ran.Remove()
 		case sctp.SCTP_SHUTDOWN_COMP:
 			ran.Log.Infoln("SCTP state is SCTP_SHUTDOWN_COMP, close the connection")
 			ran.Remove()
+		case sctp.SCTP_COMM_UP:
+			ran.Log.Infoln("SCTP association is up")
+		case sctp.SCTP_RESTART:
+			ran.Log.Infoln("SCTP association restarted")
 		default:
-			ran.Log.Warnf("SCTP state[%+v] is not handled", event.State())
+			ran.Log.Warnf("SCTP state[%d] is not handled", state)
 		}
+
 	case sctp.SCTP_SHUTDOWN_EVENT:
 		ran.Log.Infoln("SCTP_SHUTDOWN_EVENT notification, close the connection")
 		ran.Remove()
+
+	case sctp.SCTP_PEER_ADDR_CHANGE:
+		ran.Log.Infoln("SCTP_PEER_ADDR_CHANGE notification")
+
+	case sctp.SCTP_REMOTE_ERROR:
+		ran.Log.Warnln("SCTP_REMOTE_ERROR notification - peer reported error")
+
+	case sctp.SCTP_SEND_FAILED:
+		ran.Log.Warnln("SCTP_SEND_FAILED notification - message delivery failed")
+
 	default:
-		ran.Log.Warnf("Non handled notification type: 0x%x", notification.Type())
+		ran.Log.Warnf("unhandled notification type: %d", notificationType)
+	}
+}
+
+func handleGlobalSCTPNotification(notificationHeader []byte) {
+	// notificationHeader = Type (2 bytes) + Flags (2 bytes) + Length (4 bytes) = 8 bytes
+	if len(notificationHeader) < 8 {
+		logger.NgapLog.Warnf("global notification data too short: %d bytes", len(notificationHeader))
+		return
+	}
+
+	notificationType := sctp.SCTPNotificationType(binary.LittleEndian.Uint16(notificationHeader[0:2]))
+	logger.NgapLog.Debugf("handling global SCTP notification of type: %d", notificationType)
+
+	switch notificationType {
+	case sctp.SCTP_SHUTDOWN_EVENT:
+		logger.NgapLog.Warnln("global SCTP_SHUTDOWN_EVENT notification - listener shutting down")
+
+	case sctp.SCTP_ASSOC_CHANGE:
+		logger.NgapLog.Infoln("global SCTP_ASSOC_CHANGE notification")
+
+	default:
+		logger.NgapLog.Debugf("global notification type: %d", notificationType)
 	}
 }
 

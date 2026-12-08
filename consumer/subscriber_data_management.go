@@ -10,171 +10,337 @@ import (
 	"context"
 	"time"
 
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Nudm_SubscriberDataManagement"
-	"github.com/5GC-DEV/openapi-cdac/models"
-	"github.com/antihax/optional"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nudm_SDM"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	amf_context "github.com/omec-project/amf/context"
+	"github.com/omec-project/amf/logger"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 )
 
-func PutUpuAck(ue *amf_context.AmfUe, upuMacIue string) error {
-	configuration := Nudm_SubscriberDataManagement.NewConfiguration()
-	configuration.SetBasePath(ue.NudmSDMUri)
-	client := Nudm_SubscriberDataManagement.NewAPIClient(configuration)
+var tracer = otel.Tracer("amf/consumer")
 
-	ackInfo := models.AcknowledgeInfo{
-		UpuMacIue: upuMacIue,
-	}
-	upuOpt := Nudm_SubscriberDataManagement.PutUpuAckParamOpts{
-		AcknowledgeInfo: optional.NewInterface(ackInfo),
-	}
+func PutUpuAck(ctx context.Context, ue *amf_context.AmfUe, upuMacIue string) error {
+	ctx, span := tracer.Start(ctx, "HTTP PUT udm/{supi}/am-data/upu-ack")
+	defer span.End()
 
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	span.SetAttributes(
+		attribute.String("http.method", "PUT"),
+		attribute.String("nf.target", "udm"),
+		attribute.String("net.peer.name", ue.NudmSDMUri),
+		attribute.String("udm.supi", ue.GetSupi()),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+		attribute.String("upu.mac.iue", upuMacIue),
+	)
+
+	configuration := Nudm_SDM.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.NudmSDMUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	client := Nudm_SDM.NewAPIClient(configuration)
+
+	ackInfo := models.NewAcknowledgeInfoWithDefaults()
+	ackInfo.SetUpuMacIue(upuMacIue)
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_, err := client.ProvidingAcknowledgementOfUEParametersUpdateApi.PutUpuAck(ctx, ue.Supi, &upuOpt)
+	apiUpuAckRequest := client.ProvidingAcknowledgementOfUEParametersUpdateAPI.UpuAck(ctx, ue.GetSupi())
+	apiUpuAckRequest = apiUpuAckRequest.AcknowledgeInfo(*ackInfo)
+	httpResp, err := client.ProvidingAcknowledgementOfUEParametersUpdateAPI.UpuAckExecute(apiUpuAckRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("PutUpuAck response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	return err
 }
 
-func SDMGetAmData(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	configuration := Nudm_SubscriberDataManagement.NewConfiguration()
-	configuration.SetBasePath(ue.NudmSDMUri)
-	client := Nudm_SubscriberDataManagement.NewAPIClient(configuration)
+func SDMGetAmData(ctx context.Context, ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
+	ctx, span := tracer.Start(ctx, "HTTP GET udm/{supi}/am-data")
+	defer span.End()
 
-	getAmDataParamOpt := Nudm_SubscriberDataManagement.GetAmDataParamOpts{
-		PlmnId: optional.NewInterface(ue.PlmnId.Mcc + ue.PlmnId.Mnc),
+	span.SetAttributes(
+		attribute.String("http.method", "GET"),
+		attribute.String("nf.target", "udm"),
+		attribute.String("net.peer.name", ue.NudmSDMUri),
+		attribute.String("udm.supi", ue.GetSupi()),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	configuration := Nudm_SDM.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.NudmSDMUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
 	}
+	client := Nudm_SDM.NewAPIClient(configuration)
 
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	plmnId := models.NewPlmnIdNid(ue.PlmnId.GetMcc(), ue.PlmnId.GetMnc())
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	data, httpResp, localErr := client.AccessAndMobilitySubscriptionDataRetrievalApi.GetAmData(
-		ctx, ue.Supi, &getAmDataParamOpt)
+	apiGetAmDataRequest := client.AccessAndMobilitySubscriptionDataRetrievalAPI.GetAmData(ctx, ue.GetSupi())
+	apiGetAmDataRequest = apiGetAmDataRequest.PlmnId(*plmnId)
+	data, httpResp, localErr := client.AccessAndMobilitySubscriptionDataRetrievalAPI.GetAmDataExecute(apiGetAmDataRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SDMGetAmData response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if localErr == nil {
-		ue.AccessAndMobilitySubscriptionData = &data
-		ue.Gpsi = data.Gpsis[0] // TODO: select GPSI
+		ue.AccessAndMobilitySubscriptionData = data
+		if len(data.Gpsis) > 0 {
+			ue.SetGpsi(data.Gpsis[0]) // TODO: select GPSI
+		} else {
+			ue.SetGpsi("") // No GPSI associated with the UE, so clearing GPSI to avoid stale values
+		}
 	} else if httpResp != nil {
 		if httpResp.Status != localErr.Error() {
 			err = localErr
-			return
+			return problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](localErr); ok {
+			problemDetails = &problem
+		} else {
+			err = localErr
+		}
 	} else {
 		err = openapi.ReportError("server no response")
 	}
-	return
+	return problemDetails, err
 }
 
-func SDMGetSmfSelectData(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	configuration := Nudm_SubscriberDataManagement.NewConfiguration()
-	configuration.SetBasePath(ue.NudmSDMUri)
-	client := Nudm_SubscriberDataManagement.NewAPIClient(configuration)
+func SDMGetSmfSelectData(ctx context.Context, ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
+	ctx, span := tracer.Start(ctx, "HTTP GET udm/{supi}/smf-select-data")
+	defer span.End()
 
-	paramOpt := Nudm_SubscriberDataManagement.GetSmfSelectDataParamOpts{
-		PlmnId: optional.NewInterface(ue.PlmnId.Mcc + ue.PlmnId.Mnc),
+	span.SetAttributes(
+		attribute.String("http.method", "GET"),
+		attribute.String("nf.target", "udm"),
+		attribute.String("net.peer.name", ue.NudmSDMUri),
+		attribute.String("udm.supi", ue.GetSupi()),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	configuration := Nudm_SDM.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.NudmSDMUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
 	}
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	client := Nudm_SDM.NewAPIClient(configuration)
+
+	plmnId := models.NewPlmnId(ue.PlmnId.GetMcc(), ue.PlmnId.GetMnc())
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	data, httpResp, localErr := client.SMFSelectionSubscriptionDataRetrievalApi.GetSmfSelectData(ctx, ue.Supi, &paramOpt)
+	apiGetSmfSelDataRequest := client.SMFSelectionSubscriptionDataRetrievalAPI.GetSmfSelData(ctx, ue.GetSupi())
+	apiGetSmfSelDataRequest = apiGetSmfSelDataRequest.PlmnId(*plmnId)
+	data, httpResp, localErr := client.SMFSelectionSubscriptionDataRetrievalAPI.GetSmfSelDataExecute(apiGetSmfSelDataRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SDMGetSmfSelectData response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if localErr == nil {
-		ue.SmfSelectionData = &data
+		ue.SmfSelectionData = data
 	} else if httpResp != nil {
 		if httpResp.Status != localErr.Error() {
 			err = localErr
-			return
+			return problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](localErr); ok {
+			problemDetails = &problem
+		} else {
+			err = localErr
+		}
 	} else {
 		err = openapi.ReportError("server no response")
 	}
 
-	return
+	return problemDetails, err
 }
 
-func SDMGetUeContextInSmfData(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	configuration := Nudm_SubscriberDataManagement.NewConfiguration()
-	configuration.SetBasePath(ue.NudmSDMUri)
-	client := Nudm_SubscriberDataManagement.NewAPIClient(configuration)
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+func SDMGetUeContextInSmfData(ctx context.Context, ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
+	ctx, span := tracer.Start(ctx, "HTTP GET udm/{supi}/ue-context-in-smf-data")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "GET"),
+		attribute.String("nf.target", "udm"),
+		attribute.String("net.peer.name", ue.NudmSDMUri),
+		attribute.String("udm.supi", ue.GetSupi()),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	configuration := Nudm_SDM.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.NudmSDMUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	client := Nudm_SDM.NewAPIClient(configuration)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	data, httpResp, localErr := client.UEContextInSMFDataRetrievalApi.GetUeContextInSmfData(ctx, ue.Supi, nil)
+	apiGetUeCtxInSmfDataRequest := client.UEContextInSMFDataRetrievalAPI.GetUeCtxInSmfData(ctx, ue.GetSupi())
+	data, httpResp, localErr := client.UEContextInSMFDataRetrievalAPI.GetUeCtxInSmfDataExecute(apiGetUeCtxInSmfDataRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SDMGetUeContextInSmfData response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if localErr == nil {
-		ue.UeContextInSmfData = &data
+		ue.UeContextInSmfData = data
 	} else if httpResp != nil {
 		if httpResp.Status != localErr.Error() {
 			err = localErr
-			return
+			return problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](localErr); ok {
+			problemDetails = &problem
+		} else {
+			err = localErr
+		}
 	} else {
 		err = openapi.ReportError("server no response")
 	}
 
-	return
+	return problemDetails, err
 }
 
-func SDMSubscribe(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	configuration := Nudm_SubscriberDataManagement.NewConfiguration()
-	configuration.SetBasePath(ue.NudmSDMUri)
-	client := Nudm_SubscriberDataManagement.NewAPIClient(configuration)
+func SDMSubscribe(ctx context.Context, ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
+	ctx, span := tracer.Start(ctx, "HTTP POST udm/{supi}/sdm-subscriptions")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "POST"),
+		attribute.String("nf.target", "udm"),
+		attribute.String("net.peer.name", ue.NudmSDMUri),
+		attribute.String("udm.supi", ue.GetSupi()),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	configuration := Nudm_SDM.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.NudmSDMUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	client := Nudm_SDM.NewAPIClient(configuration)
 
 	amfSelf := amf_context.AMF_Self()
 	sdmSubscription := models.SdmSubscription{
 		NfInstanceId: amfSelf.NfId,
 		PlmnId:       &ue.PlmnId,
 	}
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	_, httpResp, localErr := client.SubscriptionCreationApi.Subscribe(ctx, ue.Supi, sdmSubscription)
+	apiSubscribeRequest := client.SubscriptionCreationAPI.Subscribe(ctx, ue.GetSupi())
+	apiSubscribeRequest = apiSubscribeRequest.SdmSubscription(sdmSubscription)
+	_, httpResp, localErr := client.SubscriptionCreationAPI.SubscribeExecute(apiSubscribeRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SDMSubscribe response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if localErr == nil {
-		return
+		return nil, nil
 	} else if httpResp != nil {
 		if httpResp.Status != localErr.Error() {
 			err = localErr
-			return
+			return problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](localErr); ok {
+			problemDetails = &problem
+		} else {
+			err = localErr
+		}
 	} else {
 		err = openapi.ReportError("server no response")
 	}
-	return
+	return problemDetails, err
 }
 
-func SDMGetSliceSelectionSubscriptionData(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	configuration := Nudm_SubscriberDataManagement.NewConfiguration()
-	configuration.SetBasePath(ue.NudmSDMUri)
-	client := Nudm_SubscriberDataManagement.NewAPIClient(configuration)
+func SDMGetSliceSelectionSubscriptionData(ctx context.Context, ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
+	ctx, span := tracer.Start(ctx, "HTTP GET udm/{supi}/nssai")
+	defer span.End()
 
-	paramOpt := Nudm_SubscriberDataManagement.GetNssaiParamOpts{
-		PlmnId: optional.NewInterface(ue.PlmnId.Mcc + ue.PlmnId.Mnc),
+	span.SetAttributes(
+		attribute.String("http.method", "GET"),
+		attribute.String("nf.target", "udm"),
+		attribute.String("net.peer.name", ue.NudmSDMUri),
+		attribute.String("udm.supi", ue.GetSupi()),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	configuration := Nudm_SDM.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.NudmSDMUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
 	}
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	client := Nudm_SDM.NewAPIClient(configuration)
+
+	plmnId := models.NewPlmnId(ue.PlmnId.GetMcc(), ue.PlmnId.GetMnc())
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	nssai, httpResp, localErr := client.SliceSelectionSubscriptionDataRetrievalApi.GetNssai(ctx, ue.Supi, &paramOpt)
+	apiGetNSSAIRequest := client.SliceSelectionSubscriptionDataRetrievalAPI.GetNSSAI(ctx, ue.GetSupi())
+	apiGetNSSAIRequest = apiGetNSSAIRequest.PlmnId(*plmnId)
+	nssai, httpResp, localErr := client.SliceSelectionSubscriptionDataRetrievalAPI.GetNSSAIExecute(apiGetNSSAIRequest)
+	if httpResp != nil {
+		defer func() {
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SDMGetSliceSelectionSubscriptionData response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
+
+	// Four outcomes have to be told apart, and only two of them were handled. A nil
+	// body is not an error to the generated client -- an empty or contentless response
+	// yields (nil, resp, nil) -- so ranging over the result killed the process rather
+	// than failing this one registration. Guarding only that range then sent the same
+	// case into the error branch below, where localErr.Error() dereferences a nil
+	// error and kills it just the same, one line further down.
+	if localErr == nil && nssai == nil {
+		// The subscriber has no slice-selection data. Nothing to add, and nothing
+		// wrong: leave SubscribedNssai as it is and report no error.
+		return problemDetails, err
+	}
+
 	if localErr == nil {
 		for _, defaultSnssai := range nssai.DefaultSingleNssais {
 			subscribedSnssai := models.SubscribedSnssai{
-				SubscribedSnssai: &models.Snssai{
-					Sst: defaultSnssai.Sst,
+				SubscribedSnssai: models.Snssai{
+					Sst: defaultSnssai.GetSst(),
 					Sd:  defaultSnssai.Sd,
 				},
-				DefaultIndication: true,
 			}
+			subscribedSnssai.SetDefaultIndication(true)
 			ue.SubscribedNssai = append(ue.SubscribedNssai, subscribedSnssai)
 		}
 		for _, snssai := range nssai.SingleNssais {
 			subscribedSnssai := models.SubscribedSnssai{
-				SubscribedSnssai: &models.Snssai{
-					Sst: snssai.Sst,
+				SubscribedSnssai: models.Snssai{
+					Sst: snssai.GetSst(),
 					Sd:  snssai.Sd,
 				},
-				DefaultIndication: false,
 			}
+			subscribedSnssai.SetDefaultIndication(false)
 			ue.SubscribedNssai = append(ue.SubscribedNssai, subscribedSnssai)
 		}
 	} else if httpResp != nil {
@@ -182,8 +348,11 @@ func SDMGetSliceSelectionSubscriptionData(ue *amf_context.AmfUe) (problemDetails
 			err = localErr
 			return problemDetails, err
 		}
-		problem := localErr.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](localErr); ok {
+			problemDetails = &problem
+		} else {
+			err = localErr
+		}
 	} else {
 		err = openapi.ReportError("Could not contact UDM at %v, %+v", ue.NudmSDMUri, localErr)
 	}

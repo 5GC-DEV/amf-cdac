@@ -6,59 +6,150 @@
 package producer
 
 import (
+	ctxt "context"
 	"testing"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/fsm"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/gmm"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/util"
-	"github.com/stretchr/testify/assert"
 )
 
 func init() {
-	if err := factory.InitConfigFactory("../amfTest/amfcfg.yaml"); err != nil {
+	if err := factory.InitConfigFactory("../util/testdata/amfcfg.yaml"); err != nil {
 		logger.ProducerLog.Errorf("error in InitConfigFactory: %v", err)
 	}
 
 	self := context.AMF_Self()
 	util.InitAmfContext(self)
+	self.ServedGuamiList = []models.Guami{
+		{
+			PlmnId: models.PlmnIdNid{Mcc: "208", Mnc: "93"},
+			AmfId:  "cafe00",
+		},
+	}
+	self.SupportTaiLists = []models.Tai{
+		{
+			PlmnId: models.PlmnId{Mcc: "208", Mnc: "93"},
+			Tac:    "1",
+		},
+	}
+	self.PlmnSupportList = []models.PlmnSnssai{
+		{
+			PlmnId: models.PlmnId{Mcc: "208", Mnc: "93"},
+			SNssaiList: []models.Snssai{
+				{
+					Sst: 1, Sd: openapi.PtrString("010203"),
+				},
+				{
+					Sst: 1, Sd: openapi.PtrString("112233"),
+				},
+			},
+		},
+	}
 
 	gmm.Mockinit()
 }
 
-func TestHandleOAMPurgeUEContextRequest_UEDeregistered(t *testing.T) {
-	self := context.AMF_Self()
-	var err error
-	self.Drsm, err = util.MockDrsmInit()
-	if err != nil {
-		logger.ProducerLog.Errorf("error in MockDrsmInit: %v", err)
+func TestHandleOAMPurgeUEContextRequest(t *testing.T) {
+	tests := []struct {
+		name                               string
+		setupUE                            func(*context.AMFContext) *context.AmfUe
+		expectedDeregisteredInitiatedCount uint32
+		expectedRegisteredCount            uint32
+		description                        string
+	}{
+		{
+			name: "UE_Deregistered",
+			setupUE: func(self *context.AMFContext) *context.AmfUe {
+				// UE is created but not in registered state (default deregistered)
+				return self.NewAmfUe("imsi-208930100007497")
+			},
+			expectedDeregisteredInitiatedCount: 0,
+			expectedRegisteredCount:            0,
+			description:                        "UE in deregistered state should be purged without state transitions",
+		},
+		{
+			name: "UE_Registered",
+			setupUE: func(self *context.AMFContext) *context.AmfUe {
+				amfUe := self.NewAmfUe("imsi-208930100007497")
+				// Set UE to registered state
+				amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS] = fsm.NewState(context.Registered)
+				return amfUe
+			},
+			expectedDeregisteredInitiatedCount: 1,
+			expectedRegisteredCount:            2,
+			description:                        "UE in registered state should trigger deregistration before purge",
+		},
 	}
-	amfUe := self.NewAmfUe("imsi-208930100007497")
 
-	HandleOAMPurgeUEContextRequest(amfUe.Supi, "", nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			self := context.AMF_Self()
+			var err error
+			self.Drsm, err = util.MockDrsmInit()
+			if err != nil {
+				t.Fatalf("error in MockDrsmInit: %v", err)
+			}
 
-	if _, ok := self.AmfUeFindBySupi(amfUe.Supi); ok {
-		t.Errorf("test failed")
+			// Reset mock counters
+			gmm.MockDeregisteredInitiatedCallCount = 0
+			gmm.MockRegisteredCallCount = 0
+
+			amfUe := tt.setupUE(self)
+			HandleOAMPurgeUEContextRequest(ctxt.Background(), amfUe.Supi, "", nil)
+			if _, ok := self.AmfUeFindBySupi(amfUe.Supi); ok {
+				t.Errorf("UE should have been purged from context but still exists")
+			}
+
+			if gmm.MockDeregisteredInitiatedCallCount != tt.expectedDeregisteredInitiatedCount {
+				t.Errorf("MockDeregisteredInitiatedCallCount: got = %d, want = %d",
+					gmm.MockDeregisteredInitiatedCallCount, tt.expectedDeregisteredInitiatedCount)
+			}
+
+			if gmm.MockRegisteredCallCount != tt.expectedRegisteredCount {
+				t.Errorf("MockRegisteredCallCount: got = %d, want = %d",
+					gmm.MockRegisteredCallCount, tt.expectedRegisteredCount)
+			}
+
+			t.Logf("Test passed: %s", tt.description)
+		})
 	}
-
-	assert.Equal(t, uint32(0), gmm.MockDeregisteredInitiatedCallCount)
-	assert.Equal(t, uint32(0), gmm.MockRegisteredCallCount)
 }
 
-func TestHandleOAMPurgeUEContextRequest_UERegistered(t *testing.T) {
+func TestBuildUEContextUsesProvidedAccessType(t *testing.T) {
 	self := context.AMF_Self()
-	amfUe := self.NewAmfUe("imsi-208930100007497")
-	amfUe.State[models.AccessType__3_GPP_ACCESS] = fsm.NewState(context.Registered)
+	ue := self.NewAmfUe("imsi-208930100007498")
+	defer ue.Remove()
 
-	HandleOAMPurgeUEContextRequest(amfUe.Supi, "", nil)
+	ue.State[models.ACCESSTYPE_NON_3_GPP_ACCESS] = fsm.NewState(context.Registered)
 
-	if _, ok := self.AmfUeFindBySupi(amfUe.Supi); ok {
-		t.Errorf("test failed")
+	smContext := context.NewSmContext(10)
+	smContext.SetAccessType(models.ACCESSTYPE_NON_3_GPP_ACCESS)
+	smContext.SetSmContextRef("sm-context-ref")
+	smContext.SetSnssai(models.Snssai{Sst: 1, Sd: openapi.PtrString("112233")})
+	smContext.SetDnn("internet")
+	ue.SmContextList.Store(smContext.PduSessionID(), smContext)
+
+	ueContext := buildUEContext(ue, models.ACCESSTYPE_NON_3_GPP_ACCESS)
+	if ueContext == nil {
+		t.Fatal("expected UE context for non-3GPP access")
+		return
 	}
-
-	assert.Equal(t, uint32(2), gmm.MockRegisteredCallCount)
-	assert.Equal(t, uint32(1), gmm.MockDeregisteredInitiatedCallCount)
+	if ueContext.AccessType != models.ACCESSTYPE_NON_3_GPP_ACCESS {
+		t.Fatalf("expected access type %s, got %s", models.ACCESSTYPE_NON_3_GPP_ACCESS, ueContext.AccessType)
+		return
+	}
+	if len(ueContext.PduSessions) != 1 {
+		t.Fatalf("expected 1 PDU session, got %d", len(ueContext.PduSessions))
+		return
+	}
+	if ueContext.PduSessions[0].Sd != "112233" {
+		t.Fatalf("expected SD 112233, got %s", ueContext.PduSessions[0].Sd)
+		return
+	}
 }

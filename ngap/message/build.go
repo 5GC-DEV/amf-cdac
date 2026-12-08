@@ -1,26 +1,60 @@
+// Copyright (c) 2026 Intel Corporation
+
 // SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
 // Copyright 2019 free5GC.org
-//
 // SPDX-License-Identifier: Apache-2.0
-//
 
 package message
 
 import (
 	"encoding/hex"
 	"fmt"
-	"strings"
 
-	"github.com/5GC-DEV/ngap-cdac"
-	"github.com/5GC-DEV/ngap-cdac/ngapConvert"
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/ngap-cdac/v2"
+	"github.com/5GC-DEV/ngap-cdac/v2/aper"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapConvert"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/metrics"
 	"github.com/omec-project/amf/msgtypes/ngapmsgtypes"
-	"github.com/omec-project/aper"
 )
+
+const maxAllowedNSSAIItems = 8
+
+func buildAllowedNSSAIFromAllowedSnssai(snssais []models.AllowedSnssai) (*ngapType.AllowedNSSAI, error) {
+	allowedNSSAI := new(ngapType.AllowedNSSAI)
+	seen := make(map[string]struct{}, len(snssais))
+
+	for _, allowedSnssai := range snssais {
+		if err := appendAllowedNSSAIItem(allowedNSSAI, allowedSnssai.AllowedSnssai, seen); err != nil {
+			return nil, err
+		}
+	}
+
+	return allowedNSSAI, nil
+}
+
+func appendAllowedNSSAIItem(
+	allowedNSSAI *ngapType.AllowedNSSAI,
+	snssai models.Snssai,
+	seen map[string]struct{},
+) error {
+	key := fmt.Sprintf("%d-%s", snssai.Sst, snssai.GetSd())
+	if _, ok := seen[key]; ok {
+		return nil
+	}
+	if len(allowedNSSAI.List) >= maxAllowedNSSAIItems {
+		return fmt.Errorf("allowed NSSAI count exceeds NGAP max %d", maxAllowedNSSAIItems)
+	}
+
+	allowedNSSAIItem := ngapType.AllowedNSSAIItem{}
+	allowedNSSAIItem.SNSSAI = ngapConvert.SNssaiToNgap(snssai)
+	allowedNSSAI.List = append(allowedNSSAI.List, allowedNSSAIItem)
+	seen[key] = struct{}{}
+	return nil
+}
 
 func IncrementNGAPMsgCount(pdu ngapType.NGAPPDU) {
 	if pdu.InitiatingMessage != nil {
@@ -54,10 +88,10 @@ func BuildPDUSessionResourceReleaseCommand(ue *context.RanUe, nasPdu []byte,
 	initiatingMessage := pdu.InitiatingMessage
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodePDUSessionResourceRelease
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceReleaseCommand
-	initiatingMessage.Value.PDUSessionResourceReleaseCommand = new(ngapType.PDUSessionResourceReleaseCommand)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceRelease
+	initiatingMessage.Value.PDUSessionResourceRelease = new(ngapType.PDUSessionResourceReleaseCommand)
 
-	pDUSessionResourceReleaseCommand := initiatingMessage.Value.PDUSessionResourceReleaseCommand
+	pDUSessionResourceReleaseCommand := initiatingMessage.Value.PDUSessionResourceRelease
 	PDUSessionResourceReleaseCommandIEs := &pDUSessionResourceReleaseCommand.ProtocolIEs
 
 	// AMFUENGAPID
@@ -118,10 +152,10 @@ func BuildNGSetupResponse() ([]byte, error) {
 	successfulOutcome := pdu.SuccessfulOutcome
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeNGSetup
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentNGSetupResponse
-	successfulOutcome.Value.NGSetupResponse = new(ngapType.NGSetupResponse)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentNGSetup
+	successfulOutcome.Value.NGSetup = new(ngapType.NGSetupResponse)
 
-	nGSetupResponse := successfulOutcome.Value.NGSetupResponse
+	nGSetupResponse := successfulOutcome.Value.NGSetup
 	nGSetupResponseIEs := &nGSetupResponse.ProtocolIEs
 
 	// AMFName
@@ -146,7 +180,11 @@ func BuildNGSetupResponse() ([]byte, error) {
 	servedGUAMIList := ie.Value.ServedGUAMIList
 	for _, guami := range amfSelf.ServedGuamiList {
 		servedGUAMIItem := ngapType.ServedGUAMIItem{}
-		servedGUAMIItem.GUAMI.PLMNIdentity = ngapConvert.PlmnIdToNgap(*guami.PlmnId)
+		plmnId := models.PlmnId{
+			Mcc: guami.PlmnId.GetMcc(),
+			Mnc: guami.PlmnId.GetMnc(),
+		}
+		servedGUAMIItem.GUAMI.PLMNIdentity = ngapConvert.PlmnIdToNgap(plmnId)
 		regionId, setId, prtId := ngapConvert.AmfIdToNgap(guami.AmfId)
 		servedGUAMIItem.GUAMI.AMFRegionID.Value = regionId
 		servedGUAMIItem.GUAMI.AMFSetID.Value = setId
@@ -200,10 +238,10 @@ func BuildNGSetupFailure(cause ngapType.Cause) ([]byte, error) {
 	unsuccessfulOutcome := pdu.UnsuccessfulOutcome
 	unsuccessfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeNGSetup
 	unsuccessfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentNGSetupFailure
-	unsuccessfulOutcome.Value.NGSetupFailure = new(ngapType.NGSetupFailure)
+	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentNGSetup
+	unsuccessfulOutcome.Value.NGSetup = new(ngapType.NGSetupFailure)
 
-	nGSetupFailure := unsuccessfulOutcome.Value.NGSetupFailure
+	nGSetupFailure := unsuccessfulOutcome.Value.NGSetup
 	nGSetupFailureIEs := &nGSetupFailure.ProtocolIEs
 
 	// Cause
@@ -214,60 +252,6 @@ func BuildNGSetupFailure(cause ngapType.Cause) ([]byte, error) {
 	ie.Value.Cause = &cause
 
 	nGSetupFailureIEs.List = append(nGSetupFailureIEs.List, ie)
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-func BuildNGReset(
-	cause ngapType.Cause, partOfNGInterface *ngapType.UEAssociatedLogicalNGConnectionList,
-) ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-
-	logger.NgapLog.Debugln("build NG Reset message")
-
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeNGReset
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentNGReset
-	initiatingMessage.Value.NGReset = new(ngapType.NGReset)
-
-	nGReset := initiatingMessage.Value.NGReset
-	nGResetIEs := &nGReset.ProtocolIEs
-
-	// Cause
-	ie := ngapType.NGResetIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDCause
-	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-	ie.Value.Present = ngapType.NGResetIEsPresentCause
-	ie.Value.Cause = &cause
-
-	nGResetIEs.List = append(nGResetIEs.List, ie)
-
-	// Reset Type
-	ie = ngapType.NGResetIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDResetType
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.NGResetIEsPresentResetType
-	ie.Value.ResetType = new(ngapType.ResetType)
-
-	resetType := ie.Value.ResetType
-
-	if partOfNGInterface == nil {
-		resetType.Present = ngapType.ResetTypePresentNGInterface
-		resetType.NGInterface = new(ngapType.ResetAll)
-		resetType.NGInterface.Value = ngapType.ResetAllPresentResetAll
-	} else {
-		resetType.Present = ngapType.ResetTypePresentPartOfNGInterface
-		resetType.PartOfNGInterface = new(ngapType.UEAssociatedLogicalNGConnectionList)
-		resetType.PartOfNGInterface = partOfNGInterface
-	}
-
-	nGResetIEs.List = append(nGResetIEs.List, ie)
 
 	IncrementNGAPMsgCount(pdu)
 	return ngap.Encoder(pdu)
@@ -285,10 +269,10 @@ func BuildNGResetAcknowledge(partOfNGInterface *ngapType.UEAssociatedLogicalNGCo
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeNGReset
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
 
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentNGResetAcknowledge
-	successfulOutcome.Value.NGResetAcknowledge = new(ngapType.NGResetAcknowledge)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentNGReset
+	successfulOutcome.Value.NGReset = new(ngapType.NGResetAcknowledge)
 
-	nGResetAcknowledge := successfulOutcome.Value.NGResetAcknowledge
+	nGResetAcknowledge := successfulOutcome.Value.NGReset
 	nGResetAcknowledgeIEs := &nGResetAcknowledge.ProtocolIEs
 
 	// UE-associated Logical NG-connection List (optional)
@@ -414,7 +398,7 @@ func BuildDownlinkNasTransport(ue *context.RanUe, nasPdu []byte,
 
 	// RAN Paging Priority (optional)
 	// Mobility Restriction List (optional)
-	if ue.Ran.AnType == models.AccessType__3_GPP_ACCESS && mobilityRestrictionList != nil {
+	if ue.Ran.AnType == models.ACCESSTYPE__3_GPP_ACCESS && mobilityRestrictionList != nil {
 		amfUe := ue.AmfUe
 		if amfUe == nil {
 			return nil, fmt.Errorf("amfUe is nil")
@@ -447,10 +431,10 @@ func BuildUEContextReleaseCommand(
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeUEContextRelease
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
 
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentUEContextReleaseCommand
-	initiatingMessage.Value.UEContextReleaseCommand = new(ngapType.UEContextReleaseCommand)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentUEContextRelease
+	initiatingMessage.Value.UEContextRelease = new(ngapType.UEContextReleaseCommand)
 
-	ueContextReleaseCommand := initiatingMessage.Value.UEContextReleaseCommand
+	ueContextReleaseCommand := initiatingMessage.Value.UEContextRelease
 	ueContextReleaseCommandIEs := &ueContextReleaseCommand.ProtocolIEs
 
 	// UE NGAP IDs
@@ -590,51 +574,6 @@ func BuildErrorIndication(amfUeNgapId, ranUeNgapId *int64, cause *ngapType.Cause
 	return ngap.Encoder(pdu)
 }
 
-func BuildUERadioCapabilityCheckRequest(ue *context.RanUe) ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeUERadioCapabilityCheck
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentUERadioCapabilityCheckRequest
-	initiatingMessage.Value.UERadioCapabilityCheckRequest = new(ngapType.UERadioCapabilityCheckRequest)
-
-	uERadioCapabilityCheckRequest := initiatingMessage.Value.UERadioCapabilityCheckRequest
-	uERadioCapabilityCheckRequestIEs := &uERadioCapabilityCheckRequest.ProtocolIEs
-
-	// AMF UE NGAP ID
-	ie := ngapType.UERadioCapabilityCheckRequestIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.UERadioCapabilityCheckRequestIEsPresentAMFUENGAPID
-	ie.Value.AMFUENGAPID = new(ngapType.AMFUENGAPID)
-
-	aMFUENGAPID := ie.Value.AMFUENGAPID
-	aMFUENGAPID.Value = ue.AmfUeNgapId
-
-	uERadioCapabilityCheckRequestIEs.List = append(uERadioCapabilityCheckRequestIEs.List, ie)
-
-	// RAN UE NGAP ID
-	ie = ngapType.UERadioCapabilityCheckRequestIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRANUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.UERadioCapabilityCheckRequestIEsPresentRANUENGAPID
-	ie.Value.RANUENGAPID = new(ngapType.RANUENGAPID)
-
-	rANUENGAPID := ie.Value.RANUENGAPID
-	rANUENGAPID.Value = ue.RanUeNgapId
-
-	uERadioCapabilityCheckRequestIEs.List = append(uERadioCapabilityCheckRequestIEs.List, ie)
-
-	// TODO:UE Radio Capability(optional)
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
 func BuildHandoverCancelAcknowledge(
 	ue *context.RanUe, criticalityDiagnostics *ngapType.CriticalityDiagnostics,
 ) ([]byte, error) {
@@ -645,10 +584,10 @@ func BuildHandoverCancelAcknowledge(
 	successfulOutcome := pdu.SuccessfulOutcome
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeHandoverCancel
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentHandoverCancelAcknowledge
-	successfulOutcome.Value.HandoverCancelAcknowledge = new(ngapType.HandoverCancelAcknowledge)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentHandoverCancel
+	successfulOutcome.Value.HandoverCancel = new(ngapType.HandoverCancelAcknowledge)
 
-	handoverCancelAcknowledge := successfulOutcome.Value.HandoverCancelAcknowledge
+	handoverCancelAcknowledge := successfulOutcome.Value.HandoverCancel
 	handoverCancelAcknowledgeIEs := &handoverCancelAcknowledge.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -707,10 +646,10 @@ func BuildPDUSessionResourceSetupRequest(ue *context.RanUe, nasPdu []byte,
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodePDUSessionResourceSetup
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
 
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceSetupRequest
-	initiatingMessage.Value.PDUSessionResourceSetupRequest = new(ngapType.PDUSessionResourceSetupRequest)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceSetup
+	initiatingMessage.Value.PDUSessionResourceSetup = new(ngapType.PDUSessionResourceSetupRequest)
 
-	pDUSessionResourceSetupRequest := initiatingMessage.Value.PDUSessionResourceSetupRequest
+	pDUSessionResourceSetupRequest := initiatingMessage.Value.PDUSessionResourceSetup
 	pDUSessionResourceSetupRequestIEs := &pDUSessionResourceSetupRequest.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -808,10 +747,10 @@ func BuildPDUSessionResourceModifyConfirm(
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodePDUSessionResourceModifyIndication
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
 
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentPDUSessionResourceModifyConfirm
-	successfulOutcome.Value.PDUSessionResourceModifyConfirm = new(ngapType.PDUSessionResourceModifyConfirm)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentPDUSessionResourceModifyIndication
+	successfulOutcome.Value.PDUSessionResourceModifyIndication = new(ngapType.PDUSessionResourceModifyConfirm)
 
-	pDUSessionResourceModifyConfirm := successfulOutcome.Value.PDUSessionResourceModifyConfirm
+	pDUSessionResourceModifyConfirm := successfulOutcome.Value.PDUSessionResourceModifyIndication
 	pDUSessionResourceModifyConfirmIEs := &pDUSessionResourceModifyConfirm.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -884,10 +823,10 @@ func BuildPDUSessionResourceModifyRequest(ue *context.RanUe,
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodePDUSessionResourceModify
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
 
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceModifyRequest
-	initiatingMessage.Value.PDUSessionResourceModifyRequest = new(ngapType.PDUSessionResourceModifyRequest)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceModify
+	initiatingMessage.Value.PDUSessionResourceModify = new(ngapType.PDUSessionResourceModifyRequest)
 
-	pDUSessionResourceModifyRequest := initiatingMessage.Value.PDUSessionResourceModifyRequest
+	pDUSessionResourceModifyRequest := initiatingMessage.Value.PDUSessionResourceModify
 	pDUSessionResourceModifyRequestIEs := &pDUSessionResourceModifyRequest.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -934,7 +873,7 @@ func BuildInitialContextSetupRequest(
 	nasPdu []byte,
 	pduSessionResourceSetupRequestList *ngapType.PDUSessionResourceSetupListCxtReq,
 	rrcInactiveTransitionReportRequest *ngapType.RRCInactiveTransitionReportRequest,
-	coreNetworkAssistanceInfo *ngapType.CoreNetworkAssistanceInformation,
+	coreNetworkAssistanceInfo *ngapType.CoreNetworkAssistanceInformationForInactive,
 	emergencyFallbackIndicator *ngapType.EmergencyFallbackIndicator,
 ) ([]byte, error) {
 	// Old AMF: new amf should get old amf's amf name
@@ -974,10 +913,10 @@ func BuildInitialContextSetupRequest(
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeInitialContextSetup
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
 
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentInitialContextSetupRequest
-	initiatingMessage.Value.InitialContextSetupRequest = new(ngapType.InitialContextSetupRequest)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentInitialContextSetup
+	initiatingMessage.Value.InitialContextSetup = new(ngapType.InitialContextSetupRequest)
 
-	initialContextSetupRequest := initiatingMessage.Value.InitialContextSetupRequest
+	initialContextSetupRequest := initiatingMessage.Value.InitialContextSetup
 	initialContextSetupRequestIEs := &initialContextSetupRequest.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -1026,8 +965,8 @@ func BuildInitialContextSetupRequest(
 		ie.Value.Present = ngapType.InitialContextSetupRequestIEsPresentUEAggregateMaximumBitRate
 		ie.Value.UEAggregateMaximumBitRate = new(ngapType.UEAggregateMaximumBitRate)
 
-		ueAmbrUL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Uplink)
-		ueAmbrDL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Downlink)
+		ueAmbrUL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.GetUplink())
+		ueAmbrDL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.GetDownlink())
 		ie.Value.UEAggregateMaximumBitRate.UEAggregateMaximumBitRateUL.Value = ueAmbrUL
 		ie.Value.UEAggregateMaximumBitRate.UEAggregateMaximumBitRateDL.Value = ueAmbrDL
 
@@ -1037,10 +976,10 @@ func BuildInitialContextSetupRequest(
 	// Core Network Assistance Information (optional)
 	if coreNetworkAssistanceInfo != nil {
 		ie = ngapType.InitialContextSetupRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDCoreNetworkAssistanceInformation
+		ie.Id.Value = ngapType.ProtocolIEIDCoreNetworkAssistanceInformationForInactive
 		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.InitialContextSetupRequestIEsPresentCoreNetworkAssistanceInformation
-		ie.Value.CoreNetworkAssistanceInformation = coreNetworkAssistanceInfo
+		ie.Value.Present = ngapType.InitialContextSetupRequestIEsPresentCoreNetworkAssistanceInformationForInactive
+		ie.Value.CoreNetworkAssistanceInformationForInactive = coreNetworkAssistanceInfo
 		initialContextSetupRequestIEs.List = append(initialContextSetupRequestIEs.List, ie)
 	}
 
@@ -1059,7 +998,11 @@ func BuildInitialContextSetupRequest(
 
 	servedGuami := amfSelf.ServedGuamiList[0]
 
-	*plmnID = ngapConvert.PlmnIdToNgap(*servedGuami.PlmnId)
+	plmnId := models.PlmnId{
+		Mcc: servedGuami.PlmnId.GetMcc(),
+		Mnc: servedGuami.PlmnId.GetMnc(),
+	}
+	*plmnID = ngapConvert.PlmnIdToNgap(plmnId)
 	amfRegionID.Value, amfSetID.Value, amfPtrID.Value = ngapConvert.AmfIdToNgap(servedGuami.AmfId)
 
 	initialContextSetupRequestIEs.List = append(initialContextSetupRequestIEs.List, ie)
@@ -1079,16 +1022,11 @@ func BuildInitialContextSetupRequest(
 	ie.Id.Value = ngapType.ProtocolIEIDAllowedNSSAI
 	ie.Criticality.Value = ngapType.CriticalityPresentReject
 	ie.Value.Present = ngapType.InitialContextSetupRequestIEsPresentAllowedNSSAI
-	ie.Value.AllowedNSSAI = new(ngapType.AllowedNSSAI)
-
-	allowedNSSAI := ie.Value.AllowedNSSAI
-
-	for _, allowedSnssai := range amfUe.AllowedNssai[anType] {
-		allowedNSSAIItem := ngapType.AllowedNSSAIItem{}
-		ngapSnssai := ngapConvert.SNssaiToNgap(*allowedSnssai.AllowedSnssai)
-		allowedNSSAIItem.SNSSAI = ngapSnssai
-		allowedNSSAI.List = append(allowedNSSAI.List, allowedNSSAIItem)
+	allowedNSSAI, err := buildAllowedNSSAIFromAllowedSnssai(amfUe.AllowedNssai[anType])
+	if err != nil {
+		return nil, err
 	}
+	ie.Value.AllowedNSSAI = allowedNSSAI
 
 	initialContextSetupRequestIEs.List = append(initialContextSetupRequestIEs.List, ie)
 
@@ -1133,9 +1071,9 @@ func BuildInitialContextSetupRequest(
 
 	securityKey := ie.Value.SecurityKey
 	switch ranUe.Ran.AnType {
-	case models.AccessType__3_GPP_ACCESS:
+	case models.ACCESSTYPE__3_GPP_ACCESS:
 		securityKey.Value = ngapConvert.ByteToBitString(amfUe.Kgnb, 256)
-	case models.AccessType_NON_3_GPP_ACCESS:
+	case models.ACCESSTYPE_NON_3_GPP_ACCESS:
 		securityKey.Value = ngapConvert.ByteToBitString(amfUe.Kn3iwf, 256)
 	}
 
@@ -1156,7 +1094,7 @@ func BuildInitialContextSetupRequest(
 	}
 
 	// Mobility Restriction List (optional)
-	if anType == models.AccessType__3_GPP_ACCESS {
+	if anType == models.ACCESSTYPE__3_GPP_ACCESS {
 		ie = ngapType.InitialContextSetupRequestIEs{}
 		ie.Id.Value = ngapType.ProtocolIEIDMobilityRestrictionList
 		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
@@ -1185,14 +1123,14 @@ func BuildInitialContextSetupRequest(
 	}
 
 	// Index to RAT/Frequency Selection Priority (optional)
-	if amfUe.AmPolicyAssociation != nil && amfUe.AmPolicyAssociation.Rfsp != 0 {
+	if amfUe.AmPolicyAssociation != nil && amfUe.AmPolicyAssociation.GetRfsp() != 0 {
 		ie = ngapType.InitialContextSetupRequestIEs{}
 		ie.Id.Value = ngapType.ProtocolIEIDIndexToRFSP
 		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
 		ie.Value.Present = ngapType.InitialContextSetupRequestIEsPresentIndexToRFSP
 		ie.Value.IndexToRFSP = new(ngapType.IndexToRFSP)
 
-		ie.Value.IndexToRFSP.Value = int64(amfUe.AmPolicyAssociation.Rfsp)
+		ie.Value.IndexToRFSP.Value = int64(amfUe.AmPolicyAssociation.GetRfsp())
 
 		initialContextSetupRequestIEs.List = append(initialContextSetupRequestIEs.List, ie)
 	}
@@ -1287,158 +1225,6 @@ func BuildInitialContextSetupRequest(
 	return ngap.Encoder(pdu)
 }
 
-func BuildUEContextModificationRequest(
-	amfUe *context.AmfUe,
-	anType models.AccessType,
-	oldAmfUeNgapID *int64,
-	rrcInactiveTransitionReportRequest *ngapType.RRCInactiveTransitionReportRequest,
-	coreNetworkAssistanceInfo *ngapType.CoreNetworkAssistanceInformation,
-	mobilityRestrictionList *ngapType.MobilityRestrictionList,
-	emergencyFallbackIndicator *ngapType.EmergencyFallbackIndicator,
-) ([]byte, error) {
-	// accessType indicate amfUe send this msg for which accessType
-	// oldAmfUeNgapID: if amf allocate a new amf ue ngap id to amfUe, the caller should
-	// update the context by itself, and pass the old AmfUeNgapID to this function
-	// for other parameters, please reference the comments in BuildInitialContextSetupRequest
-
-	// TODO: Ran Paging Priority (optional) [int: 1~256] TS 38.413 9.3.3.15, TS 23.501
-	// TODO: fill IE securityKey & ueSecurityCapabilities to code
-
-	if amfUe == nil {
-		return nil, fmt.Errorf("amfUe is nil")
-	}
-
-	ranUe, ok := amfUe.RanUe[anType]
-	if !ok {
-		return nil, fmt.Errorf("ranUe for %s is nil", anType)
-	}
-
-	var pdu ngapType.NGAPPDU
-
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeUEContextModification
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentUEContextModificationRequest
-	initiatingMessage.Value.UEContextModificationRequest = new(ngapType.UEContextModificationRequest)
-
-	uEContextModificationRequest := initiatingMessage.Value.UEContextModificationRequest
-	uEContextModificationRequestIEs := &uEContextModificationRequest.ProtocolIEs
-
-	// AMF UE NGAP ID
-	ie := ngapType.UEContextModificationRequestIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentAMFUENGAPID
-	ie.Value.AMFUENGAPID = new(ngapType.AMFUENGAPID)
-
-	aMFUENGAPID := ie.Value.AMFUENGAPID
-	if oldAmfUeNgapID != nil {
-		aMFUENGAPID.Value = *oldAmfUeNgapID
-	} else {
-		aMFUENGAPID.Value = ranUe.AmfUeNgapId
-	}
-
-	uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-
-	// RAN UE NGAP ID
-	ie = ngapType.UEContextModificationRequestIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRANUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentRANUENGAPID
-	ie.Value.RANUENGAPID = new(ngapType.RANUENGAPID)
-
-	rANUENGAPID := ie.Value.RANUENGAPID
-	rANUENGAPID.Value = ranUe.RanUeNgapId
-
-	uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-
-	// Ran Paging Priority (optional)
-
-	// Security Key (optional)
-
-	// Index to RAT/Frequency Selection Priority (optional)
-	if amfUe.AmPolicyAssociation != nil && amfUe.AmPolicyAssociation.Rfsp != 0 {
-		ie = ngapType.UEContextModificationRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDIndexToRFSP
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentIndexToRFSP
-		ie.Value.IndexToRFSP = new(ngapType.IndexToRFSP)
-
-		ie.Value.IndexToRFSP.Value = int64(amfUe.AmPolicyAssociation.Rfsp)
-
-		uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-	}
-
-	// UE Aggregate Maximum Bit Rate (optional)
-	if amfUe.AccessAndMobilitySubscriptionData != nil &&
-		amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr != nil {
-		ie = ngapType.UEContextModificationRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDUEAggregateMaximumBitRate
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentUEAggregateMaximumBitRate
-		ie.Value.UEAggregateMaximumBitRate = new(ngapType.UEAggregateMaximumBitRate)
-
-		ueAmbrUL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Uplink)
-		ueAmbrDL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Downlink)
-		ie.Value.UEAggregateMaximumBitRate.UEAggregateMaximumBitRateUL.Value = ueAmbrUL
-		ie.Value.UEAggregateMaximumBitRate.UEAggregateMaximumBitRateDL.Value = ueAmbrDL
-
-		uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-	}
-
-	// UE Security Capabilities (optional)
-
-	// Core Network Assistance Information (optional)
-	if coreNetworkAssistanceInfo != nil {
-		ie = ngapType.UEContextModificationRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDCoreNetworkAssistanceInformation
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentCoreNetworkAssistanceInformation
-		ie.Value.CoreNetworkAssistanceInformation = coreNetworkAssistanceInfo
-		uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-	}
-
-	// Emergency Fallback Indicator (optional)
-	if emergencyFallbackIndicator != nil {
-		ie = ngapType.UEContextModificationRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDEmergencyFallbackIndicator
-		ie.Criticality.Value = ngapType.CriticalityPresentReject
-		ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentEmergencyFallbackIndicator
-		ie.Value.EmergencyFallbackIndicator = emergencyFallbackIndicator
-		uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-	}
-
-	// New AMF UE NGAP ID (optional)
-	if oldAmfUeNgapID != nil {
-		ie = ngapType.UEContextModificationRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDNewAMFUENGAPID
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentNewAMFUENGAPID
-		ie.Value.NewAMFUENGAPID = new(ngapType.AMFUENGAPID)
-
-		ie.Value.NewAMFUENGAPID.Value = ranUe.AmfUeNgapId
-
-		uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-	}
-
-	// RRC Inactive Transition Report Request (optional)
-	if rrcInactiveTransitionReportRequest != nil {
-		ie = ngapType.UEContextModificationRequestIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDRRCInactiveTransitionReportRequest
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.UEContextModificationRequestIEsPresentRRCInactiveTransitionReportRequest
-		ie.Value.RRCInactiveTransitionReportRequest = rrcInactiveTransitionReportRequest
-		uEContextModificationRequestIEs.List = append(uEContextModificationRequestIEs.List, ie)
-	}
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
 // pduSessionResourceHandoverList: provided by amf and transfer is return from smf
 // pduSessionResourceToReleaseList: provided by amf and transfer is return from smf
 // criticalityDiagnostics = criticalityDiagonstics IE in receiver node's error indication
@@ -1457,10 +1243,10 @@ func BuildHandoverCommand(
 	successfulOutcome := pdu.SuccessfulOutcome
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeHandoverPreparation
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentHandoverCommand
-	successfulOutcome.Value.HandoverCommand = new(ngapType.HandoverCommand)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentHandoverPreparation
+	successfulOutcome.Value.HandoverPreparation = new(ngapType.HandoverCommand)
 
-	handoverCommand := successfulOutcome.Value.HandoverCommand
+	handoverCommand := successfulOutcome.Value.HandoverPreparation
 	handoverCommandIEs := &handoverCommand.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -1569,10 +1355,10 @@ func BuildHandoverPreparationFailure(sourceUe *context.RanUe, cause ngapType.Cau
 	unsuccessfulOutcome := pdu.UnsuccessfulOutcome
 	unsuccessfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeHandoverPreparation
 	unsuccessfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentHandoverPreparationFailure
-	unsuccessfulOutcome.Value.HandoverPreparationFailure = new(ngapType.HandoverPreparationFailure)
+	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentHandoverPreparation
+	unsuccessfulOutcome.Value.HandoverPreparation = new(ngapType.HandoverPreparationFailure)
 
-	handoverPreparationFailure := unsuccessfulOutcome.Value.HandoverPreparationFailure
+	handoverPreparationFailure := unsuccessfulOutcome.Value.HandoverPreparation
 	handoverPreparationFailureIEs := &handoverPreparationFailure.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -1653,10 +1439,10 @@ func BuildHandoverRequest(ue *context.RanUe, cause ngapType.Cause,
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeHandoverResourceAllocation
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
 
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentHandoverRequest
-	initiatingMessage.Value.HandoverRequest = new(ngapType.HandoverRequest)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentHandoverResourceAllocation
+	initiatingMessage.Value.HandoverResourceAllocation = new(ngapType.HandoverRequest)
 
-	handoverRequest := initiatingMessage.Value.HandoverRequest
+	handoverRequest := initiatingMessage.Value.HandoverResourceAllocation
 	handoverRequestIEs := &handoverRequest.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -1699,8 +1485,8 @@ func BuildHandoverRequest(ue *context.RanUe, cause ngapType.Cause,
 	ie.Value.Present = ngapType.HandoverRequestIEsPresentUEAggregateMaximumBitRate
 	ie.Value.UEAggregateMaximumBitRate = new(ngapType.UEAggregateMaximumBitRate)
 
-	ueAmbrUL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Uplink)
-	ueAmbrDL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.Downlink)
+	ueAmbrUL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.GetUplink())
+	ueAmbrDL := ngapConvert.UEAmbrToInt64(amfUe.AccessAndMobilitySubscriptionData.SubscribedUeAmbr.GetDownlink())
 	ie.Value.UEAggregateMaximumBitRate.UEAggregateMaximumBitRateUL.Value = ueAmbrUL
 	ie.Value.UEAggregateMaximumBitRate.UEAggregateMaximumBitRateDL.Value = ueAmbrDL
 
@@ -1762,16 +1548,11 @@ func BuildHandoverRequest(ue *context.RanUe, cause ngapType.Cause,
 	ie.Id.Value = ngapType.ProtocolIEIDAllowedNSSAI
 	ie.Criticality.Value = ngapType.CriticalityPresentReject
 	ie.Value.Present = ngapType.HandoverRequestIEsPresentAllowedNSSAI
-	ie.Value.AllowedNSSAI = new(ngapType.AllowedNSSAI)
-
-	allowedNSSAI := ie.Value.AllowedNSSAI
-	for _, snssaiItem := range amfSelf.PlmnSupportList[0].SNssaiList {
-		allowedNSSAIItem := ngapType.AllowedNSSAIItem{}
-
-		ngapSnssai := ngapConvert.SNssaiToNgap(snssaiItem)
-		allowedNSSAIItem.SNSSAI = ngapSnssai
-		allowedNSSAI.List = append(allowedNSSAI.List, allowedNSSAIItem)
+	allowedNSSAI, err := buildAllowedNSSAIFromAllowedSnssai(amfUe.AllowedNssai[ue.Ran.AnType])
+	if err != nil {
+		return nil, err
 	}
+	ie.Value.AllowedNSSAI = allowedNSSAI
 
 	handoverRequestIEs.List = append(handoverRequestIEs.List, ie)
 
@@ -1800,8 +1581,11 @@ func BuildHandoverRequest(ue *context.RanUe, cause ngapType.Cause,
 	amfPtrID := &guami.AMFPointer
 
 	servedGuami := amfSelf.ServedGuamiList[0]
-
-	*plmnID = ngapConvert.PlmnIdToNgap(*servedGuami.PlmnId)
+	plmnId := models.PlmnId{
+		Mcc: servedGuami.PlmnId.GetMcc(),
+		Mnc: servedGuami.PlmnId.GetMnc(),
+	}
+	*plmnID = ngapConvert.PlmnIdToNgap(plmnId)
 	amfRegionID.Value, amfSetID.Value, amfPtrID.Value = ngapConvert.AmfIdToNgap(servedGuami.AmfId)
 
 	handoverRequestIEs.List = append(handoverRequestIEs.List, ie)
@@ -1857,12 +1641,10 @@ func BuildPathSwitchRequestAcknowledge(
 	pduSessionResourceSwitchedList ngapType.PDUSessionResourceSwitchedList,
 	pduSessionResourceReleasedList ngapType.PDUSessionResourceReleasedListPSAck,
 	newSecurityContextIndicator bool,
-	coreNetworkAssistanceInformation *ngapType.CoreNetworkAssistanceInformation,
+	coreNetworkAssistanceInformation *ngapType.CoreNetworkAssistanceInformationForInactive,
 	rrcInactiveTransitionReportRequest *ngapType.RRCInactiveTransitionReportRequest,
 	criticalityDiagnostics *ngapType.CriticalityDiagnostics,
 ) ([]byte, error) {
-	amfSelf := context.AMF_Self()
-
 	var pdu ngapType.NGAPPDU
 	pdu.Present = ngapType.NGAPPDUPresentSuccessfulOutcome
 	pdu.SuccessfulOutcome = new(ngapType.SuccessfulOutcome)
@@ -1871,10 +1653,10 @@ func BuildPathSwitchRequestAcknowledge(
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodePathSwitchRequest
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
 
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentPathSwitchRequestAcknowledge
-	successfulOutcome.Value.PathSwitchRequestAcknowledge = new(ngapType.PathSwitchRequestAcknowledge)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentPathSwitchRequest
+	successfulOutcome.Value.PathSwitchRequest = new(ngapType.PathSwitchRequestAcknowledge)
 
-	pathSwitchRequestAck := successfulOutcome.Value.PathSwitchRequestAcknowledge
+	pathSwitchRequestAck := successfulOutcome.Value.PathSwitchRequest
 	pathSwitchRequestAckIEs := &pathSwitchRequestAck.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -1977,26 +1759,20 @@ func BuildPathSwitchRequestAcknowledge(
 	ie.Id.Value = ngapType.ProtocolIEIDAllowedNSSAI
 	ie.Criticality.Value = ngapType.CriticalityPresentReject
 	ie.Value.Present = ngapType.PathSwitchRequestAcknowledgeIEsPresentAllowedNSSAI
-	ie.Value.AllowedNSSAI = new(ngapType.AllowedNSSAI)
-
-	allowedNSSAI := ie.Value.AllowedNSSAI
-	// plmnSupportList[0] is serving plmn
-	for _, modelSnssai := range amfSelf.PlmnSupportList[0].SNssaiList {
-		allowedNSSAIItem := ngapType.AllowedNSSAIItem{}
-
-		ngapSnssai := ngapConvert.SNssaiToNgap(modelSnssai)
-		allowedNSSAIItem.SNSSAI = ngapSnssai
-		allowedNSSAI.List = append(allowedNSSAI.List, allowedNSSAIItem)
+	allowedNSSAI, err := buildAllowedNSSAIFromAllowedSnssai(ue.AmfUe.AllowedNssai[ue.Ran.AnType])
+	if err != nil {
+		return nil, err
 	}
+	ie.Value.AllowedNSSAI = allowedNSSAI
 	pathSwitchRequestAckIEs.List = append(pathSwitchRequestAckIEs.List, ie)
 
 	// Core Network Assistance Information (optional)
 	if coreNetworkAssistanceInformation != nil {
 		ie = ngapType.PathSwitchRequestAcknowledgeIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDCoreNetworkAssistanceInformation
+		ie.Id.Value = ngapType.ProtocolIEIDCoreNetworkAssistanceInformationForInactive
 		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.PathSwitchRequestAcknowledgeIEsPresentCoreNetworkAssistanceInformation
-		ie.Value.CoreNetworkAssistanceInformation = coreNetworkAssistanceInformation
+		ie.Value.Present = ngapType.PathSwitchRequestAcknowledgeIEsPresentCoreNetworkAssistanceInformationForInactive
+		ie.Value.CoreNetworkAssistanceInformationForInactive = coreNetworkAssistanceInformation
 		pathSwitchRequestAckIEs.List = append(pathSwitchRequestAckIEs.List, ie)
 	}
 
@@ -2040,10 +1816,10 @@ func BuildPathSwitchRequestFailure(
 	unsuccessfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodePathSwitchRequest
 	unsuccessfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
 
-	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentPathSwitchRequestFailure
-	unsuccessfulOutcome.Value.PathSwitchRequestFailure = new(ngapType.PathSwitchRequestFailure)
+	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentPathSwitchRequest
+	unsuccessfulOutcome.Value.PathSwitchRequest = new(ngapType.PathSwitchRequestFailure)
 
-	pathSwitchRequestFailure := unsuccessfulOutcome.Value.PathSwitchRequestFailure
+	pathSwitchRequestFailure := unsuccessfulOutcome.Value.PathSwitchRequest
 	pathSwitchRequestFailureIEs := &pathSwitchRequestFailure.ProtocolIEs
 
 	// AMF UE NGAP ID
@@ -2152,6 +1928,27 @@ func BuildDownlinkRanStatusTransfer(ue *context.RanUe,
 // Paging Priority: is included only if the AMF receives an Namf_Communication_N1N2MessageTransfer message
 // with an ARP value associated with
 // priority services (e.g., MPS, MCS), as configured by the operator. (TS 23.502 4.2.3.3, TS 23.501 5.22.3)
+// parseGuti splits a 5G GUTI string into its 6-hex-char AMF ID and 8-hex-char
+// 5G-TMSI components. A GUTI is <MCC(3)><MNC(2|3)><AMF ID(6)><5G-TMSI(8)>, i.e.
+// 19 characters when the MNC has 2 digits and 20 when it has 3. Any other length
+// is rejected rather than sliced, which would otherwise panic on a short or empty
+// GUTI (e.g. a UE that has not yet been assigned one). The AMF ID and 5G-TMSI
+// are validated as hex, so callers can hex-decode them without a second check.
+func parseGuti(guti string) (amfID, tmsi string, err error) {
+	switch len(guti) {
+	case 19: // 2-digit MNC
+		amfID, tmsi = guti[5:11], guti[11:]
+	case 20: // 3-digit MNC
+		amfID, tmsi = guti[6:12], guti[12:]
+	default:
+		return "", "", fmt.Errorf("invalid GUTI length %d (want 19 or 20)", len(guti))
+	}
+	if _, err := hex.DecodeString(amfID + tmsi); err != nil {
+		return "", "", fmt.Errorf("invalid GUTI %q: AMF ID / 5G-TMSI is not hex: %w", guti, err)
+	}
+	return amfID, tmsi, nil
+}
+
 // pagingOriginNon3GPP: TS 23.502 4.2.3.3 step 4b: If the UE is simultaneously registered over
 // 3GPP and non-3GPP accesses in the same PLMN,
 // the UE is in CM-IDLE state in both 3GPP access and non-3GPP access, and the PDU Session ID in step 3a
@@ -2188,18 +1985,12 @@ func BuildPaging(
 	uePagingIdentity.Present = ngapType.UEPagingIdentityPresentFiveGSTMSI
 	uePagingIdentity.FiveGSTMSI = new(ngapType.FiveGSTMSI)
 
-	var amfID string
-	var tmsi string
-	if len(ue.Guti) == 19 {
-		amfID = ue.Guti[5:11]
-		tmsi = ue.Guti[11:]
-	} else {
-		amfID = ue.Guti[6:12]
-		tmsi = ue.Guti[12:]
+	amfID, tmsi, err := parseGuti(ue.GetGuti())
+	if err != nil {
+		return nil, fmt.Errorf("build Paging for ue[%s]: %w", ue.GetSupi(), err)
 	}
 	_, amfSetID, amfPointer := ngapConvert.AmfIdToNgap(amfID)
 
-	var err error
 	uePagingIdentity.FiveGSTMSI.AMFSetID.Value = amfSetID
 	uePagingIdentity.FiveGSTMSI.AMFPointer.Value = amfPointer
 	uePagingIdentity.FiveGSTMSI.FiveGTMSI.Value, err = hex.DecodeString(tmsi)
@@ -2219,14 +2010,14 @@ func BuildPaging(
 	ie.Value.TAIListForPaging = new(ngapType.TAIListForPaging)
 
 	taiListForPaging := ie.Value.TAIListForPaging
-	if ue.RegistrationArea[models.AccessType__3_GPP_ACCESS] == nil {
-		err = fmt.Errorf("registration area of ue[%s] is empty", ue.Supi)
+	if ue.RegistrationArea[models.ACCESSTYPE__3_GPP_ACCESS] == nil {
+		err = fmt.Errorf("registration area of ue[%s] is empty", ue.GetSupi())
 		return nil, err
 	} else {
-		for _, tai := range ue.RegistrationArea[models.AccessType__3_GPP_ACCESS] {
+		for _, tai := range ue.RegistrationArea[models.ACCESSTYPE__3_GPP_ACCESS] {
 			var tac []byte
 			taiListforPagingItem := ngapType.TAIListForPagingItem{}
-			taiListforPagingItem.TAI.PLMNIdentity = ngapConvert.PlmnIdToNgap(*tai.PlmnId)
+			taiListforPagingItem.TAI.PLMNIdentity = ngapConvert.PlmnIdToNgap(tai.PlmnId)
 			tac, err = hex.DecodeString(tai.Tac)
 			if err != nil {
 				logger.NgapLog.Errorf("[Build Error] DecodeString tai.Tac error: %+v", err)
@@ -2292,13 +2083,13 @@ func BuildPaging(
 				recommendedCellItem.NGRANCGI.Present = ngapType.NGRANCGIPresentNRCGI
 				recommendedCellItem.NGRANCGI.NRCGI = new(ngapType.NRCGI)
 				nrCGI := recommendedCellItem.NGRANCGI.NRCGI
-				nrCGI.PLMNIdentity = ngapConvert.PlmnIdToNgap(*recommendedCell.NgRanCGI.NRCGI.PlmnId)
+				nrCGI.PLMNIdentity = ngapConvert.PlmnIdToNgap(recommendedCell.NgRanCGI.NRCGI.PlmnId)
 				nrCGI.NRCellIdentity.Value = ngapConvert.HexToBitString(recommendedCell.NgRanCGI.NRCGI.NrCellId, 36)
 			case context.NgRanCgiPresentEUTRACGI:
 				recommendedCellItem.NGRANCGI.Present = ngapType.NGRANCGIPresentEUTRACGI
 				recommendedCellItem.NGRANCGI.EUTRACGI = new(ngapType.EUTRACGI)
 				eutraCGI := recommendedCellItem.NGRANCGI.EUTRACGI
-				eutraCGI.PLMNIdentity = ngapConvert.PlmnIdToNgap(*recommendedCell.NgRanCGI.EUTRACGI.PlmnId)
+				eutraCGI.PLMNIdentity = ngapConvert.PlmnIdToNgap(recommendedCell.NgRanCGI.EUTRACGI.PlmnId)
 				eutraCGI.EUTRACellIdentity.Value = ngapConvert.HexToBitString(recommendedCell.NgRanCGI.EUTRACGI.EutraCellId, 28)
 			}
 
@@ -2396,11 +2187,9 @@ func BuildRerouteNasRequest(ue *context.AmfUe, anType models.AccessType, amfUeNg
 	// <MCC><MNC><AMF Region ID><AMF Set ID><AMF Pointer><5G-TMSI>
 	// <MCC><MNC> is 3 bytes, <AMF Region ID><AMF Set ID><AMF Pointer> is 3 bytes
 	// 1 byte is 2 characters
-	var amfID string
-	if len(ue.Guti) == 19 { // MNC is 2 char
-		amfID = ue.Guti[5:11]
-	} else {
-		amfID = ue.Guti[6:12]
+	amfID, _, err := parseGuti(ue.GetGuti())
+	if err != nil {
+		return nil, fmt.Errorf("build RerouteNASRequest for ue[%s]: %w", ue.GetSupi(), err)
 	}
 	_, amfSetID, _ := ngapConvert.AmfIdToNgap(amfID)
 
@@ -2437,10 +2226,10 @@ func BuildRanConfigurationUpdateAcknowledge(
 	successfulOutcome := pdu.SuccessfulOutcome
 	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeRANConfigurationUpdate
 	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentRANConfigurationUpdateAcknowledge
-	successfulOutcome.Value.RANConfigurationUpdateAcknowledge = new(ngapType.RANConfigurationUpdateAcknowledge)
+	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentRANConfigurationUpdate
+	successfulOutcome.Value.RANConfigurationUpdate = new(ngapType.RANConfigurationUpdateAcknowledge)
 
-	rANConfigurationUpdateAcknowledge := successfulOutcome.Value.RANConfigurationUpdateAcknowledge
+	rANConfigurationUpdateAcknowledge := successfulOutcome.Value.RANConfigurationUpdate
 	rANConfigurationUpdateAcknowledgeIEs := &rANConfigurationUpdateAcknowledge.ProtocolIEs
 
 	// Criticality Doagnostics(Optional)
@@ -2473,10 +2262,10 @@ func BuildRanConfigurationUpdateFailure(
 	unsuccessfulOutcome := pdu.UnsuccessfulOutcome
 	unsuccessfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodeRANConfigurationUpdate
 	unsuccessfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
-	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentRANConfigurationUpdateFailure
-	unsuccessfulOutcome.Value.RANConfigurationUpdateFailure = new(ngapType.RANConfigurationUpdateFailure)
+	unsuccessfulOutcome.Value.Present = ngapType.UnsuccessfulOutcomePresentRANConfigurationUpdate
+	unsuccessfulOutcome.Value.RANConfigurationUpdate = new(ngapType.RANConfigurationUpdateFailure)
 
-	rANConfigurationUpdateFailure := unsuccessfulOutcome.Value.RANConfigurationUpdateFailure
+	rANConfigurationUpdateFailure := unsuccessfulOutcome.Value.RANConfigurationUpdate
 	rANConfigurationUpdateFailureIEs := &rANConfigurationUpdateFailure.ProtocolIEs
 
 	// Cause
@@ -2556,82 +2345,6 @@ func BuildAMFStatusIndication(unavailableGUAMIList ngapType.UnavailableGUAMIList
 	return ngap.Encoder(pdu)
 }
 
-// TS 23.501 5.19.5.2
-// amfOverloadResponse: the required behaviour of NG-RAN, provided by AMF
-// amfTrafficLoadReductionIndication(int 1~99): indicates the percentage of the type
-// of traffic relative to the instantaneous incoming rate at the NG-RAN node, provided by AMF
-// overloadStartNSSAIList: overload slices, provide by AMF
-func BuildOverloadStart(
-	amfOverloadResponse *ngapType.OverloadResponse,
-	amfTrafficLoadReductionIndication int64,
-	overloadStartNSSAIList *ngapType.OverloadStartNSSAIList,
-) ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeOverloadStart
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentIgnore
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentOverloadStart
-	initiatingMessage.Value.OverloadStart = new(ngapType.OverloadStart)
-
-	overloadStart := initiatingMessage.Value.OverloadStart
-	overloadStartIEs := &overloadStart.ProtocolIEs
-
-	// AMF Overload Response (optional)
-	if amfOverloadResponse != nil {
-		ie := ngapType.OverloadStartIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDAMFOverloadResponse
-		ie.Criticality.Value = ngapType.CriticalityPresentReject
-		ie.Value.Present = ngapType.OverloadStartIEsPresentAMFOverloadResponse
-		ie.Value.AMFOverloadResponse = amfOverloadResponse
-		overloadStartIEs.List = append(overloadStartIEs.List, ie)
-	}
-
-	// AMF Traffic Load Reduction Indication (optional)
-	if amfTrafficLoadReductionIndication != 0 {
-		ie := ngapType.OverloadStartIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDAMFTrafficLoadReductionIndication
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.OverloadStartIEsPresentAMFTrafficLoadReductionIndication
-		ie.Value.AMFTrafficLoadReductionIndication = &ngapType.TrafficLoadReductionIndication{
-			Value: amfTrafficLoadReductionIndication,
-		}
-		overloadStartIEs.List = append(overloadStartIEs.List, ie)
-	}
-
-	// Overload Start NSSAI List (optional)
-	if overloadStartNSSAIList != nil {
-		ie := ngapType.OverloadStartIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDOverloadStartNSSAIList
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.OverloadStartIEsPresentOverloadStartNSSAIList
-		ie.Value.OverloadStartNSSAIList = overloadStartNSSAIList
-		overloadStartIEs.List = append(overloadStartIEs.List, ie)
-	}
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-func BuildOverloadStop() ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeOverloadStop
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentOverloadStop
-	initiatingMessage.Value.OverloadStop = new(ngapType.OverloadStop)
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
 func BuildDownlinkRanConfigurationTransfer(
 	sONConfigurationTransfer *ngapType.SONConfigurationTransfer,
 ) ([]byte, error) {
@@ -2661,145 +2374,6 @@ func BuildDownlinkRanConfigurationTransfer(
 		ie.Value.SONConfigurationTransferDL = sONConfigurationTransfer
 
 		downlinkRANConfigurationTransferIEs.List = append(downlinkRANConfigurationTransferIEs.List, ie)
-	}
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-func BuildDownlinkNonUEAssociatedNRPPATransport(
-	ue *context.RanUe, nRPPaPDU ngapType.NRPPaPDU,
-) ([]byte, error) {
-	// NRPPa PDU is by pass
-	// NRPPa PDU is from LMF define in 4.13.5.6
-
-	var pdu ngapType.NGAPPDU
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeDownlinkNonUEAssociatedNRPPaTransport
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentIgnore
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentDownlinkNonUEAssociatedNRPPaTransport
-	initiatingMessage.Value.DownlinkNonUEAssociatedNRPPaTransport = new(ngapType.DownlinkNonUEAssociatedNRPPaTransport)
-
-	downlinkNonUEAssociatedNRPPaTransport := initiatingMessage.Value.DownlinkNonUEAssociatedNRPPaTransport
-	downlinkNonUEAssociatedNRPPaTransportIEs := &downlinkNonUEAssociatedNRPPaTransport.ProtocolIEs
-
-	// Routing ID
-	// Routing id in the ran context
-	ie := ngapType.DownlinkNonUEAssociatedNRPPaTransportIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRoutingID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DownlinkNonUEAssociatedNRPPaTransportIEsPresentRoutingID
-	ie.Value.RoutingID = new(ngapType.RoutingID)
-
-	var err error
-	routingID := ie.Value.RoutingID
-	routingID.Value, err = hex.DecodeString(ue.RoutingID)
-	if err != nil {
-		logger.NgapLog.Errorf("[Build Error] DecodeString ue.RoutingID error: %+v", err)
-	}
-
-	downlinkNonUEAssociatedNRPPaTransportIEs.List = append(downlinkNonUEAssociatedNRPPaTransportIEs.List, ie)
-
-	// NRPPa-PDU
-	ie = ngapType.DownlinkNonUEAssociatedNRPPaTransportIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDNRPPaPDU
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DownlinkNonUEAssociatedNRPPaTransportIEsPresentNRPPaPDU
-	ie.Value.NRPPaPDU = new(ngapType.NRPPaPDU)
-
-	ie.Value.NRPPaPDU = &nRPPaPDU
-
-	downlinkNonUEAssociatedNRPPaTransportIEs.List = append(downlinkNonUEAssociatedNRPPaTransportIEs.List, ie)
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-func BuildTraceStart() ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-	return ngap.Encoder(pdu)
-}
-
-func BuildDeactivateTrace(amfUe *context.AmfUe, anType models.AccessType) ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-
-	ranUe, ok := amfUe.RanUe[anType]
-	if !ok {
-		return nil, fmt.Errorf("ranUe for %s is nil", anType)
-	}
-
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeDeactivateTrace
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentIgnore
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentDeactivateTrace
-	initiatingMessage.Value.DeactivateTrace = new(ngapType.DeactivateTrace)
-
-	deactivateTrace := initiatingMessage.Value.DeactivateTrace
-	deactivateTraceIEs := &deactivateTrace.ProtocolIEs
-
-	// AMF UE NGAP ID
-	ie := ngapType.DeactivateTraceIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DeactivateTraceIEsPresentAMFUENGAPID
-	ie.Value.AMFUENGAPID = new(ngapType.AMFUENGAPID)
-
-	aMFUENGAPID := ie.Value.AMFUENGAPID
-	aMFUENGAPID.Value = ranUe.AmfUeNgapId
-
-	deactivateTraceIEs.List = append(deactivateTraceIEs.List, ie)
-
-	// RAN UE NGAP ID
-	ie = ngapType.DeactivateTraceIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRANUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DeactivateTraceIEsPresentRANUENGAPID
-	ie.Value.RANUENGAPID = new(ngapType.RANUENGAPID)
-
-	rANUENGAPID := ie.Value.RANUENGAPID
-	rANUENGAPID.Value = ranUe.RanUeNgapId
-
-	deactivateTraceIEs.List = append(deactivateTraceIEs.List, ie)
-	if amfUe.TraceData != nil {
-		// NG-RAN TraceID
-		ie = ngapType.DeactivateTraceIEs{}
-		ie.Id.Value = ngapType.ProtocolIEIDNGRANTraceID
-		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-		ie.Value.Present = ngapType.DeactivateTraceIEsPresentNGRANTraceID
-		ie.Value.NGRANTraceID = new(ngapType.NGRANTraceID)
-
-		// TODO:composed of the following TS:32.422
-		traceData := *amfUe.TraceData
-		subStringSlice := strings.Split(traceData.TraceRef, "-")
-
-		if len(subStringSlice) != 2 {
-			logger.NgapLog.Warnln("traceRef format is not correct")
-		}
-
-		plmnID := models.PlmnId{}
-		plmnID.Mcc = subStringSlice[0][:3]
-		plmnID.Mnc = subStringSlice[0][3:]
-		traceID, err := hex.DecodeString(subStringSlice[1])
-		if err != nil {
-			logger.NgapLog.Errorf("[Build Error] DecodeString traceID error: %+v", err)
-		}
-
-		tmp := ngapConvert.PlmnIdToNgap(plmnID)
-		traceReference := append(tmp.Value, traceID...)
-		trsr := ranUe.Trsr
-		trsrNgap, err := hex.DecodeString(trsr)
-		if err != nil {
-			logger.NgapLog.Errorf(
-				"[Build Error] DecodeString trsr error: %+v", err)
-		}
-		ie.Value.NGRANTraceID.Value = append(traceReference, trsrNgap...)
-		deactivateTraceIEs.List = append(deactivateTraceIEs.List, ie)
 	}
 	IncrementNGAPMsgCount(pdu)
 	return ngap.Encoder(pdu)
@@ -2891,282 +2465,6 @@ func BuildLocationReportingControl(
 	}
 
 	locationReportingControlIEs.List = append(locationReportingControlIEs.List, ie)
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-func BuildUETNLABindingReleaseRequest(ue *context.RanUe) ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeUETNLABindingRelease
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentIgnore
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentUETNLABindingReleaseRequest
-	initiatingMessage.Value.UETNLABindingReleaseRequest = new(ngapType.UETNLABindingReleaseRequest)
-
-	uETNLABindingReleaseRequest := initiatingMessage.Value.UETNLABindingReleaseRequest
-	uETNLABindingReleaseRequestIEs := &uETNLABindingReleaseRequest.ProtocolIEs
-
-	// AMF UE NGAP ID
-	ie := ngapType.UETNLABindingReleaseRequestIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.UETNLABindingReleaseRequestIEsPresentAMFUENGAPID
-	ie.Value.AMFUENGAPID = new(ngapType.AMFUENGAPID)
-
-	aMFUENGAPID := ie.Value.AMFUENGAPID
-	aMFUENGAPID.Value = ue.AmfUeNgapId
-
-	uETNLABindingReleaseRequestIEs.List = append(uETNLABindingReleaseRequestIEs.List, ie)
-
-	// RAN UE NGAP ID
-	ie = ngapType.UETNLABindingReleaseRequestIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRANUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.UETNLABindingReleaseRequestIEsPresentRANUENGAPID
-	ie.Value.RANUENGAPID = new(ngapType.RANUENGAPID)
-
-	rANUENGAPID := ie.Value.RANUENGAPID
-	rANUENGAPID.Value = ue.RanUeNgapId
-
-	uETNLABindingReleaseRequestIEs.List = append(uETNLABindingReleaseRequestIEs.List, ie)
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-// Weight Factor associated with each of the TNL association within the AMF
-func BuildAMFConfigurationUpdate(tNLassociationUsage ngapType.TNLAssociationUsage,
-	tNLAddressWeightFactor ngapType.TNLAddressWeightFactor,
-) ([]byte, error) {
-	amfSelf := context.AMF_Self()
-	var pdu ngapType.NGAPPDU
-
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeAMFConfigurationUpdate
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentAMFConfigurationUpdate
-	initiatingMessage.Value.AMFConfigurationUpdate = new(ngapType.AMFConfigurationUpdate)
-
-	aMFConfigurationUpdate := initiatingMessage.Value.AMFConfigurationUpdate
-	aMFConfigurationUpdateIEs := &aMFConfigurationUpdate.ProtocolIEs
-
-	//	AMF Name(optional)
-	ie := ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFName
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.AMFConfigurationUpdateIEsPresentAMFName
-	ie.Value.AMFName = new(ngapType.AMFName)
-
-	aMFName := ie.Value.AMFName
-	aMFName.Value = amfSelf.Name
-
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	//	Served GUAMI List
-	ie = ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDServedGUAMIList
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.AMFConfigurationUpdateIEsPresentServedGUAMIList
-	ie.Value.ServedGUAMIList = new(ngapType.ServedGUAMIList)
-
-	servedGUAMIList := ie.Value.ServedGUAMIList
-	for _, guami := range amfSelf.ServedGuamiList {
-		servedGUAMIItem := ngapType.ServedGUAMIItem{}
-		servedGUAMIItem.GUAMI.PLMNIdentity = ngapConvert.PlmnIdToNgap(*guami.PlmnId)
-		regionId, setId, prtId := ngapConvert.AmfIdToNgap(guami.AmfId)
-		servedGUAMIItem.GUAMI.AMFRegionID.Value = regionId
-		servedGUAMIItem.GUAMI.AMFSetID.Value = setId
-		servedGUAMIItem.GUAMI.AMFPointer.Value = prtId
-		servedGUAMIList.List = append(servedGUAMIList.List, servedGUAMIItem)
-	}
-
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	//	relative AMF Capability
-	ie = ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRelativeAMFCapacity
-	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-	ie.Value.Present = ngapType.NGSetupResponseIEsPresentRelativeAMFCapacity
-	ie.Value.RelativeAMFCapacity = new(ngapType.RelativeAMFCapacity)
-	relativeAMFCapacity := ie.Value.RelativeAMFCapacity
-	relativeAMFCapacity.Value = amfSelf.RelativeCapacity
-
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	//	PLMN Support List
-	ie = ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDPLMNSupportList
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.AMFConfigurationUpdateIEsPresentPLMNSupportList
-	ie.Value.PLMNSupportList = new(ngapType.PLMNSupportList)
-
-	pLMNSupportList := ie.Value.PLMNSupportList
-	for _, plmnItem := range amfSelf.PlmnSupportList {
-		pLMNSupportItem := ngapType.PLMNSupportItem{}
-		pLMNSupportItem.PLMNIdentity = ngapConvert.PlmnIdToNgap(plmnItem.PlmnId)
-		for _, snssai := range plmnItem.SNssaiList {
-			sliceSupportItem := ngapType.SliceSupportItem{}
-			sliceSupportItem.SNSSAI = ngapConvert.SNssaiToNgap(snssai)
-			pLMNSupportItem.SliceSupportList.List = append(pLMNSupportItem.SliceSupportList.List, sliceSupportItem)
-		}
-		pLMNSupportList.List = append(pLMNSupportList.List, pLMNSupportItem)
-	}
-
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	//	AMF TNL Association to Add List
-	ie = ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFTNLAssociationToAddList
-	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-	ie.Value.Present = ngapType.AMFConfigurationUpdateIEsPresentAMFTNLAssociationToAddList
-	ie.Value.AMFTNLAssociationToAddList = new(ngapType.AMFTNLAssociationToAddList)
-
-	aMFTNLAssociationToAddList := ie.Value.AMFTNLAssociationToAddList
-
-	//	AMFTNLAssociationToAddItem in AMFTNLAssociationToAddList
-	aMFTNLAssociationToAddItem := ngapType.AMFTNLAssociationToAddItem{}
-	aMFTNLAssociationToAddItem.AMFTNLAssociationAddress.Present = ngapType.CPTransportLayerInformationPresentEndpointIPAddress
-	aMFTNLAssociationToAddItem.AMFTNLAssociationAddress.EndpointIPAddress = new(ngapType.TransportLayerAddress)
-	*aMFTNLAssociationToAddItem.AMFTNLAssociationAddress.EndpointIPAddress = ngapConvert.IPAddressToNgap(amfSelf.RegisterIPv4, amfSelf.HttpIPv6Address)
-
-	//	AMF TNL Association Usage[optional]
-	if aMFTNLAssociationToAddItem.TNLAssociationUsage != nil {
-		aMFTNLAssociationToAddItem.TNLAssociationUsage = new(ngapType.TNLAssociationUsage)
-		aMFTNLAssociationToAddItem.TNLAssociationUsage = &tNLassociationUsage
-	}
-
-	//	AMF TNL Address Weight Factor
-	aMFTNLAssociationToAddItem.TNLAddressWeightFactor = tNLAddressWeightFactor
-
-	aMFTNLAssociationToAddList.List = append(aMFTNLAssociationToAddList.List, aMFTNLAssociationToAddItem)
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	//	AMF TNL Association to Remove List
-	ie = ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFTNLAssociationToRemoveList
-	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-	ie.Value.Present = ngapType.AMFConfigurationUpdateIEsPresentAMFTNLAssociationToRemoveList
-	ie.Value.AMFTNLAssociationToRemoveList = new(ngapType.AMFTNLAssociationToRemoveList)
-
-	aMFTNLAssociationToRemoveList := ie.Value.AMFTNLAssociationToRemoveList
-
-	//	AMFTNLAssociationToRemoveItem
-	aMFTNLAssociationToRemoveItem := ngapType.AMFTNLAssociationToRemoveItem{}
-	aMFTNLAssociationToRemoveItem.AMFTNLAssociationAddress.Present = ngapType.CPTransportLayerInformationPresentEndpointIPAddress
-	aMFTNLAssociationToRemoveItem.AMFTNLAssociationAddress.EndpointIPAddress = new(ngapType.TransportLayerAddress)
-	*aMFTNLAssociationToRemoveItem.AMFTNLAssociationAddress.EndpointIPAddress = ngapConvert.IPAddressToNgap(amfSelf.RegisterIPv4, amfSelf.HttpIPv6Address)
-
-	aMFTNLAssociationToRemoveList.List = append(aMFTNLAssociationToRemoveList.List, aMFTNLAssociationToRemoveItem)
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	//	AMFTNLAssociationToUpdateList
-	ie = ngapType.AMFConfigurationUpdateIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFTNLAssociationToUpdateList
-	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
-	ie.Value.Present = ngapType.AMFConfigurationUpdateIEsPresentAMFTNLAssociationToUpdateList
-	ie.Value.AMFTNLAssociationToUpdateList = new(ngapType.AMFTNLAssociationToUpdateList)
-
-	aMFTNLAssociationToUpdateList := ie.Value.AMFTNLAssociationToUpdateList
-
-	//	AMFTNLAssociationAddress in AMFTNLAssociationtoUpdateItem
-	aMFTNLAssociationToUpdateItem := ngapType.AMFTNLAssociationToUpdateItem{}
-	aMFTNLAssociationToUpdateItem.AMFTNLAssociationAddress.Present = ngapType.CPTransportLayerInformationPresentEndpointIPAddress
-	aMFTNLAssociationToUpdateItem.AMFTNLAssociationAddress.EndpointIPAddress = new(ngapType.TransportLayerAddress)
-	*aMFTNLAssociationToUpdateItem.AMFTNLAssociationAddress.EndpointIPAddress = ngapConvert.IPAddressToNgap(amfSelf.RegisterIPv4, amfSelf.HttpIPv6Address)
-
-	//	TNLAssociationUsage in AMFTNLAssociationtoUpdateItem [optional]
-	if aMFTNLAssociationToUpdateItem.TNLAssociationUsage != nil {
-		aMFTNLAssociationToUpdateItem.TNLAssociationUsage = new(ngapType.TNLAssociationUsage)
-		aMFTNLAssociationToUpdateItem.TNLAssociationUsage = &tNLassociationUsage
-	}
-	//	TNLAddressWeightFactor in AMFTNLAssociationtoUpdateItem [optional]
-	if aMFTNLAssociationToUpdateItem.TNLAddressWeightFactor != nil {
-		aMFTNLAssociationToUpdateItem.TNLAddressWeightFactor = new(ngapType.TNLAddressWeightFactor)
-		aMFTNLAssociationToUpdateItem.TNLAddressWeightFactor = &tNLAddressWeightFactor
-	}
-	aMFTNLAssociationToUpdateList.List = append(aMFTNLAssociationToUpdateList.List, aMFTNLAssociationToUpdateItem)
-	aMFConfigurationUpdateIEs.List = append(aMFConfigurationUpdateIEs.List, ie)
-
-	IncrementNGAPMsgCount(pdu)
-	return ngap.Encoder(pdu)
-}
-
-// NRPPa PDU is a pdu from LMF to RAN defined in TS 23.502 4.13.5.5 step 3
-// NRPPa PDU is by pass
-func BuildDownlinkUEAssociatedNRPPaTransport(ue *context.RanUe, nRPPaPDU ngapType.NRPPaPDU) ([]byte, error) {
-	var pdu ngapType.NGAPPDU
-	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
-	pdu.InitiatingMessage = new(ngapType.InitiatingMessage)
-
-	initiatingMessage := pdu.InitiatingMessage
-	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeDownlinkUEAssociatedNRPPaTransport
-	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentIgnore
-
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentDownlinkUEAssociatedNRPPaTransport
-	initiatingMessage.Value.DownlinkUEAssociatedNRPPaTransport = new(ngapType.DownlinkUEAssociatedNRPPaTransport)
-
-	downlinkUEAssociatedNRPPaTransport := initiatingMessage.Value.DownlinkUEAssociatedNRPPaTransport
-	downlinkUEAssociatedNRPPaTransportIEs := &downlinkUEAssociatedNRPPaTransport.ProtocolIEs
-
-	// AMF UE NGAP ID
-	ie := ngapType.DownlinkUEAssociatedNRPPaTransportIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDAMFUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DownlinkUEAssociatedNRPPaTransportIEsPresentAMFUENGAPID
-	ie.Value.AMFUENGAPID = new(ngapType.AMFUENGAPID)
-
-	aMFUENGAPID := ie.Value.AMFUENGAPID
-	aMFUENGAPID.Value = ue.AmfUeNgapId
-
-	downlinkUEAssociatedNRPPaTransportIEs.List = append(downlinkUEAssociatedNRPPaTransportIEs.List, ie)
-
-	// RAN UE NGAP ID
-	ie = ngapType.DownlinkUEAssociatedNRPPaTransportIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRANUENGAPID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DownlinkUEAssociatedNRPPaTransportIEsPresentRANUENGAPID
-	ie.Value.RANUENGAPID = new(ngapType.RANUENGAPID)
-
-	rANUENGAPID := ie.Value.RANUENGAPID
-	rANUENGAPID.Value = ue.RanUeNgapId
-
-	downlinkUEAssociatedNRPPaTransportIEs.List = append(downlinkUEAssociatedNRPPaTransportIEs.List, ie)
-
-	// Routing ID
-	ie = ngapType.DownlinkUEAssociatedNRPPaTransportIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDRoutingID
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DownlinkUEAssociatedNRPPaTransportIEsPresentRoutingID
-	ie.Value.RoutingID = new(ngapType.RoutingID)
-
-	var err error
-	routingID := ie.Value.RoutingID
-	routingID.Value, err = hex.DecodeString(ue.RoutingID)
-	if err != nil {
-		logger.NgapLog.Errorf("[Build Error] DecodeString ue.RoutingID error: %+v", err)
-	}
-
-	downlinkUEAssociatedNRPPaTransportIEs.List = append(downlinkUEAssociatedNRPPaTransportIEs.List, ie)
-
-	// NRPPa-PDU
-	ie = ngapType.DownlinkUEAssociatedNRPPaTransportIEs{}
-	ie.Id.Value = ngapType.ProtocolIEIDNRPPaPDU
-	ie.Criticality.Value = ngapType.CriticalityPresentReject
-	ie.Value.Present = ngapType.DownlinkUEAssociatedNRPPaTransportIEsPresentNRPPaPDU
-	ie.Value.NRPPaPDU = new(ngapType.NRPPaPDU)
-
-	ie.Value.NRPPaPDU = &nRPPaPDU
-
-	downlinkUEAssociatedNRPPaTransportIEs.List = append(downlinkUEAssociatedNRPPaTransportIEs.List, ie)
 
 	IncrementNGAPMsgCount(pdu)
 	return ngap.Encoder(pdu)

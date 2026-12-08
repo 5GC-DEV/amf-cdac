@@ -8,19 +8,21 @@
 package context
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"net"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/nfConfigApi"
 	"github.com/5GC-DEV/util-cdac/drsm"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
+	"github.com/bytedance/sonic"
 	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
 )
@@ -30,27 +32,28 @@ var (
 	tmsiGenerator                    *idgenerator.IDGenerator = nil
 	amfUeNGAPIDGenerator             *idgenerator.IDGenerator = nil
 	amfStatusSubscriptionIDGenerator *idgenerator.IDGenerator = nil
-	mutex                            sync.Mutex
+	amfContextMutex                  sync.Mutex
 )
 
 func init() {
 	AMF_Self().LadnPool = make(map[string]*LADN)
 	AMF_Self().EventSubscriptionIDGenerator = idgenerator.NewGenerator(1, math.MaxInt32)
 	AMF_Self().Name = "amf"
-	AMF_Self().UriScheme = models.UriScheme_HTTPS
+	AMF_Self().UriScheme = models.URISCHEME_HTTPS
 	AMF_Self().RelativeCapacity = 0xff
 	AMF_Self().ServedGuamiList = make([]models.Guami, 0, MaxNumOfServedGuamiList)
-	AMF_Self().PlmnSupportList = make([]factory.PlmnSupportItem, 0, MaxNumOfPLMNs)
-	AMF_Self().NfService = make(map[models.ServiceName]models.NfService)
+	AMF_Self().PlmnSupportList = make([]models.PlmnSnssai, 0, maxNumOfPLMNs)
+	AMF_Self().NfService = make(map[models.ServiceName]models.NFService)
 	AMF_Self().NetworkName.Full = "aether"
 	if !AMF_Self().EnableDbStore {
 		tmsiGenerator = idgenerator.NewGenerator(1, math.MaxInt32)
 		amfStatusSubscriptionIDGenerator = idgenerator.NewGenerator(1, math.MaxInt32)
-		amfUeNGAPIDGenerator = idgenerator.NewGenerator(1, MaxValueOfAmfUeNgapId)
+		amfUeNGAPIDGenerator = idgenerator.NewGenerator(1, maxValueOfAmfUeNgapId)
 	}
 }
 
 type AMFContext struct {
+	Rcvd                            bool
 	Drsm                            drsm.DrsmInterface
 	EventSubscriptionIDGenerator    *idgenerator.IDGenerator
 	EventSubscriptions              sync.Map
@@ -60,11 +63,11 @@ type AMFContext struct {
 	LadnPool                        map[string]*LADN // dnn as key
 	SupportTaiLists                 []models.Tai
 	ServedGuamiList                 []models.Guami
-	PlmnSupportList                 []factory.PlmnSupportItem
+	PlmnSupportList                 []models.PlmnSnssai
 	RelativeCapacity                int64
 	NfId                            string
 	Name                            string
-	NfService                       map[models.ServiceName]models.NfService // nfservice that amf support
+	NfService                       map[models.ServiceName]models.NFService // nfservice that amf support
 	UriScheme                       models.UriScheme
 	BindingIPv4                     string
 	SBIPort                         int
@@ -110,11 +113,6 @@ type SecurityAlgorithm struct {
 	CipheringOrder []uint8 // slice of security.AlgCipheringXXX
 }
 
-func NewPlmnSupportItem() (item factory.PlmnSupportItem) {
-	item.SNssaiList = make([]models.Snssai, 0, MaxNumOfSlice)
-	return
-}
-
 func (context *AMFContext) TmsiAllocate() int32 {
 	var val int32
 	var err error
@@ -154,35 +152,38 @@ func (context *AMFContext) AllocateAmfUeNgapID() (int64, error) {
 
 func (context *AMFContext) AllocateGutiToUe(ue *AmfUe) {
 	servedGuami := context.ServedGuamiList[0]
-	ue.Tmsi = context.TmsiAllocate()
+	tmsi := context.TmsiAllocate()
+	ue.SetTmsi(tmsi)
 
-	plmnID := servedGuami.PlmnId.Mcc + servedGuami.PlmnId.Mnc
-	tmsiStr := fmt.Sprintf("%08x", ue.Tmsi)
-	ue.Guti = plmnID + servedGuami.AmfId + tmsiStr
+	plmnID := servedGuami.PlmnId.GetMcc() + servedGuami.PlmnId.GetMnc()
+	tmsiStr := fmt.Sprintf("%08x", tmsi)
+	ue.SetGuti(plmnID + servedGuami.AmfId + tmsiStr)
 }
 
 func (context *AMFContext) ReAllocateGutiToUe(ue *AmfUe) {
 	var err error
 	servedGuami := context.ServedGuamiList[0]
+	oldTmsi := ue.GetTmsi()
 	if context.EnableDbStore {
-		err = context.Drsm.ReleaseInt32ID(ue.Tmsi)
+		err = context.Drsm.ReleaseInt32ID(oldTmsi)
 	} else {
-		tmsiGenerator.FreeID(int64(ue.Tmsi))
+		tmsiGenerator.FreeID(int64(oldTmsi))
 	}
 	if err != nil {
 		logger.ContextLog.Errorf("Error releasing tmsi: %v", err)
 	}
-	ue.Tmsi = context.TmsiAllocate()
+	tmsi := context.TmsiAllocate()
+	ue.SetTmsi(tmsi)
 
-	plmnID := servedGuami.PlmnId.Mcc + servedGuami.PlmnId.Mnc
-	tmsiStr := fmt.Sprintf("%08x", ue.Tmsi)
-	ue.Guti = plmnID + servedGuami.AmfId + tmsiStr
+	plmnID := servedGuami.PlmnId.GetMcc() + servedGuami.PlmnId.GetMnc()
+	tmsiStr := fmt.Sprintf("%08x", tmsi)
+	ue.SetGuti(plmnID + servedGuami.AmfId + tmsiStr)
 }
 
 func (context *AMFContext) AllocateRegistrationArea(ue *AmfUe, anType models.AccessType) {
 	// clear the previous registration area if need
-	if len(ue.RegistrationArea[anType]) > 0 {
-		ue.RegistrationArea[anType] = nil
+	if ue.RegistrationAreaLen(anType) > 0 {
+		ue.SetRegistrationArea(anType, nil)
 	}
 
 	// allocate a new tai list as a registration area to ue
@@ -200,13 +201,13 @@ func (context *AMFContext) AllocateRegistrationArea(ue *AmfUe, anType models.Acc
 	}
 	for _, supportTai := range taiList {
 		if reflect.DeepEqual(supportTai, ue.Tai) {
-			ue.RegistrationArea[anType] = append(ue.RegistrationArea[anType], supportTai)
+			ue.AppendRegistrationArea(anType, supportTai)
 			break
 		}
 	}
 }
 
-func (context *AMFContext) NewAMFStatusSubscription(subscriptionData models.SubscriptionData) (subscriptionID string) {
+func (context *AMFContext) NewAMFStatusSubscription(subscriptionData models.SubscriptionDataAmf) (subscriptionID string) {
 	var id int32
 	var err error
 	if context.EnableDbStore {
@@ -227,9 +228,9 @@ func (context *AMFContext) NewAMFStatusSubscription(subscriptionData models.Subs
 }
 
 // Return Value: (subscriptionData *models.SubScriptionData, ok bool)
-func (context *AMFContext) FindAMFStatusSubscription(subscriptionID string) (*models.SubscriptionData, bool) {
+func (context *AMFContext) FindAMFStatusSubscription(subscriptionID string) (*models.SubscriptionDataAmf, bool) {
 	if value, ok := context.AMFStatusSubscriptions.Load(subscriptionID); ok {
-		subscriptionData := value.(models.SubscriptionData)
+		subscriptionData := value.(models.SubscriptionDataAmf)
 		return &subscriptionData, ok
 	} else {
 		return nil, false
@@ -277,13 +278,13 @@ func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
 	if len(supi) == 0 {
 		logger.ContextLog.Errorf("Supi is nil")
 	}
-	ue.Supi = supi
-	context.UePool.Store(ue.Supi, ue)
+	ue.SetSupi(supi)
+	context.UePool.Store(supi, ue)
 }
 
 func (context *AMFContext) NewAmfUe(supi string) *AmfUe {
-	mutex.Lock()
-	defer mutex.Unlock()
+	amfContextMutex.Lock()
+	defer amfContextMutex.Unlock()
 	ue := AmfUe{}
 	ue.init()
 
@@ -318,7 +319,7 @@ func (context *AMFContext) AmfUeFindBySupi(supi string) (ue *AmfUe, ok bool) {
 		ue, ok = DbFetchUeBySupi(supi)
 		if ue != nil && ok {
 			logger.ContextLog.Infoln("Ue with supi found in DB : ", supi)
-			context.UePool.Store(ue.Supi, ue)
+			context.UePool.Store(supi, ue)
 		} else {
 			logger.ContextLog.Infoln("Ue with Supi not found locally and in DB: ", supi)
 		}
@@ -332,7 +333,7 @@ func (context *AMFContext) AmfUeFindBySupi(supi string) (ue *AmfUe, ok bool) {
 func (context *AMFContext) AmfUeFindByPei(pei string) (ue *AmfUe, ok bool) {
 	context.UePool.Range(func(key, value interface{}) bool {
 		candidate := value.(*AmfUe)
-		if ok = (candidate.Pei == pei); ok {
+		if ok = (candidate.GetPei() == pei); ok {
 			ue = candidate
 			return false
 		}
@@ -357,7 +358,7 @@ func (context *AMFContext) AmfUeDeleteBySuci(suci string) (ue *AmfUe, ok bool) {
 	context.UePool.Range(func(key, value interface{}) bool {
 		candidate := value.(*AmfUe)
 		if ok = (candidate.Suci == suci); ok {
-			context.UePool.Delete(candidate.Supi)
+			context.UePool.Delete(candidate.GetSupi())
 			candidate.TxLog.Infof("uecontext removed based on suci")
 			candidate.Remove()
 			return false
@@ -370,6 +371,7 @@ func (context *AMFContext) AmfUeDeleteBySuci(suci string) (ue *AmfUe, ok bool) {
 func (context *AMFContext) NewAmfRan(conn net.Conn) *AmfRan {
 	ran := AmfRan{}
 	ran.SupportedTAList = NewSupportedTAIList()
+	ran.RanUeList = make(map[int64]*RanUe)
 	ran.Conn = conn
 	ran.GnbIp = conn.RemoteAddr().String()
 	ran.Log = logger.NgapLog.With(logger.FieldRanAddr, conn.RemoteAddr().String())
@@ -388,6 +390,7 @@ func (context *AMFContext) AmfRanFindByConn(conn net.Conn) (*AmfRan, bool) {
 func (context *AMFContext) NewAmfRanAddr(remoteAddr string) *AmfRan {
 	ran := AmfRan{}
 	ran.SupportedTAList = NewSupportedTAIList()
+	ran.RanUeList = make(map[int64]*RanUe)
 	ran.GnbIp = remoteAddr
 	ran.Log = logger.NgapLog.With(logger.FieldRanAddr, remoteAddr)
 	context.AmfRanPool.Store(remoteAddr, &ran)
@@ -397,6 +400,7 @@ func (context *AMFContext) NewAmfRanAddr(remoteAddr string) *AmfRan {
 func (context *AMFContext) NewAmfRanId(GnbId string) *AmfRan {
 	ran := AmfRan{}
 	ran.SupportedTAList = NewSupportedTAIList()
+	ran.RanUeList = make(map[int64]*RanUe)
 	ran.GnbId = GnbId
 	ran.Log = logger.NgapLog.With(logger.FieldRanId, GnbId)
 	context.AmfRanPool.Store(GnbId, &ran)
@@ -449,15 +453,6 @@ func (context *AMFContext) DeleteAmfRanId(gnbId string) {
 	context.AmfRanPool.Delete(gnbId)
 }
 
-func (context *AMFContext) InSupportDnnList(targetDnn string) bool {
-	for _, dnn := range context.SupportDnnLists {
-		if dnn == targetDnn {
-			return true
-		}
-	}
-	return false
-}
-
 func (context *AMFContext) InPlmnSupportList(snssai models.Snssai) bool {
 	for _, plmnSupportItem := range context.PlmnSupportList {
 		for _, supportSnssai := range plmnSupportItem.SNssaiList {
@@ -470,7 +465,7 @@ func (context *AMFContext) InPlmnSupportList(snssai models.Snssai) bool {
 }
 
 func mapToByte(data map[string]interface{}) (ret []byte) {
-	ret, err := json.Marshal(data)
+	ret, err := sonic.Marshal(data)
 	if err != nil {
 		logger.ContextLog.Error(err)
 	}
@@ -480,7 +475,7 @@ func mapToByte(data map[string]interface{}) (ret []byte) {
 func (context *AMFContext) AmfUeFindByGutiLocal(guti string) (ue *AmfUe, ok bool) {
 	context.UePool.Range(func(key, value interface{}) bool {
 		candidate := value.(*AmfUe)
-		if ok = (candidate.Guti == guti); ok {
+		if ok = (candidate.GetGuti() == guti); ok {
 			ue = candidate
 			return false
 		}
@@ -493,7 +488,7 @@ func (context *AMFContext) AmfUeFindByGutiLocal(guti string) (ue *AmfUe, ok bool
 func (context *AMFContext) AmfUeFindBySupiLocal(supi string) (ue *AmfUe, ok bool) {
 	context.UePool.Range(func(key, value interface{}) bool {
 		candidate := value.(*AmfUe)
-		if ok = (candidate.Supi == supi); ok {
+		if ok = (candidate.GetSupi() == supi); ok {
 			ue = candidate
 			return false
 		}
@@ -511,7 +506,7 @@ func (context *AMFContext) AmfUeFindByGuti(guti string) (ue *AmfUe, ok bool) {
 		ue, ok = DbFetchUeByGuti(guti)
 		if ue != nil && ok {
 			logger.ContextLog.Infoln("Ue with Guti found in DB : ", guti)
-			context.UePool.Store(ue.Supi, ue)
+			context.UePool.Store(ue.GetSupi(), ue)
 		} else {
 			logger.ContextLog.Infoln("Ue with Guti not found locally and in DB: ", guti)
 		}
@@ -560,7 +555,25 @@ func (context *AMFContext) RanUeFindByAmfUeNgapID(amfUeNgapID int64) *RanUe {
 }
 
 func (context *AMFContext) GetIPv4Uri() string {
+	return context.GetSbiUri()
+}
+
+func (context *AMFContext) GetSbiUri() string {
 	return fmt.Sprintf("%s://%s:%d", context.UriScheme, context.RegisterIPv4, context.SBIPort)
+}
+
+func (context *AMFContext) RegisterIPv4Address() string {
+	if ip := net.ParseIP(context.RegisterIPv4); ip != nil && ip.To4() != nil {
+		return context.RegisterIPv4
+	}
+	return ""
+}
+
+func (context *AMFContext) RegisterFQDN() string {
+	if context.RegisterIPv4Address() != "" {
+		return ""
+	}
+	return context.RegisterIPv4
 }
 
 func (context *AMFContext) InitNFService(serivceName []string, version string) {
@@ -568,26 +581,31 @@ func (context *AMFContext) InitNFService(serivceName []string, version string) {
 	versionUri := "v" + tmpVersion[0]
 	for index, nameString := range serivceName {
 		name := models.ServiceName(nameString)
-		context.NfService[name] = models.NfService{
+		ipEndPoint := models.NewIpEndPoint()
+		ipEndPoint.SetTransport(models.TRANSPORTPROTOCOL_TCP)
+		ipEndPoint.SetPort(int32(context.SBIPort))
+		nfService := models.NFService{
 			ServiceInstanceId: strconv.Itoa(index),
 			ServiceName:       name,
-			Versions: &[]models.NfServiceVersion{
+			Versions: []models.NFServiceVersion{
 				{
 					ApiFullVersion:  version,
 					ApiVersionInUri: versionUri,
 				},
 			},
 			Scheme:          context.UriScheme,
-			NfServiceStatus: models.NfServiceStatus_REGISTERED,
-			ApiPrefix:       context.GetIPv4Uri(),
-			IpEndPoints: &[]models.IpEndPoint{
-				{
-					Ipv4Address: context.RegisterIPv4,
-					Transport:   models.TransportProtocol_TCP,
-					Port:        int32(context.SBIPort),
-				},
+			NfServiceStatus: models.NFSERVICESTATUS_REGISTERED,
+			IpEndPoints: []models.IpEndPoint{
+				*ipEndPoint,
 			},
 		}
+		nfService.SetApiPrefix(context.GetSbiUri())
+		if registerIPv4 := context.RegisterIPv4Address(); registerIPv4 != "" {
+			nfService.IpEndPoints[0].SetIpv4Address(registerIPv4)
+		} else if fqdn := context.RegisterFQDN(); fqdn != "" {
+			nfService.SetFqdn(fqdn)
+		}
+		context.NfService[name] = nfService
 	}
 }
 
@@ -620,7 +638,7 @@ func (context *AMFContext) Reset() {
 	context.ServedGuamiList = context.ServedGuamiList[:0]
 	context.RelativeCapacity = 0xff
 	context.NfId = ""
-	context.UriScheme = models.UriScheme_HTTPS
+	context.UriScheme = models.URISCHEME_HTTPS
 	context.SBIPort = 0
 	context.BindingIPv4 = ""
 	context.RegisterIPv4 = ""
@@ -632,4 +650,132 @@ func (context *AMFContext) Reset() {
 // Create new AMF context
 func AMF_Self() *AMFContext {
 	return &amfContext
+}
+
+func UpdateAmfContext(amfContext *AMFContext, newConfig []nfConfigApi.AccessAndMobility) error {
+	amfContextMutex.Lock()
+	defer amfContextMutex.Unlock()
+	logger.ContextLog.Infoln("processing config update from polling service")
+	if len(newConfig) == 0 {
+		logger.ContextLog.Warnln("received empty access and mobility config, clearing dynamic AMF context")
+		amfContext.SupportTaiLists = amfContext.SupportTaiLists[:0]
+		amfContext.PlmnSupportList = amfContext.PlmnSupportList[:0]
+		amfContext.ServedGuamiList = amfContext.ServedGuamiList[:0]
+		amfContext.Rcvd = false
+		return nil
+	}
+	newSupportedTais, newPlmnSnssaiList, newGuamiList := ConvertAccessAndMobilityList(newConfig)
+	amfContext.SupportTaiLists = newSupportedTais
+	amfContext.PlmnSupportList = newPlmnSnssaiList
+	amfContext.ServedGuamiList = newGuamiList
+	amfContext.Rcvd = true
+
+	logger.ContextLog.Debugln("AMF context updated from dynamic config successfully")
+	return nil
+}
+
+func ConvertAccessAndMobilityList(newConfig []nfConfigApi.AccessAndMobility) ([]models.Tai, []models.PlmnSnssai, []models.Guami) {
+	newSupportedTais := []models.Tai{}
+	var newPlmnSnssaiList []models.PlmnSnssai
+	var newGuamiList []models.Guami
+	newPlmnSupportItemsMap := make(map[models.PlmnId]map[string]models.Snssai)
+
+	for _, plmnSnssaiTacs := range newConfig {
+		newPlmn := models.PlmnId{
+			Mcc: plmnSnssaiTacs.PlmnId.GetMcc(),
+			Mnc: plmnSnssaiTacs.PlmnId.GetMnc(),
+		}
+		newSnssai := models.Snssai{
+			Sst: plmnSnssaiTacs.Snssai.Sst,
+		}
+		if plmnSnssaiTacs.Snssai.GetSd() != "" {
+			newSnssai.Sd = plmnSnssaiTacs.Snssai.Sd
+		}
+		if newPlmnSupportItemsMap[newPlmn] == nil {
+			newPlmnSupportItemsMap[newPlmn] = map[string]models.Snssai{}
+		}
+		newPlmnSupportItemsMap[newPlmn][fmt.Sprintf("%d:%s", newSnssai.GetSst(), newSnssai.GetSd())] = newSnssai
+		if len(plmnSnssaiTacs.Tacs) == 0 {
+			logger.ContextLog.Warnf("empty TACs for %+v (SNssai: %+v)", plmnSnssaiTacs.PlmnId, plmnSnssaiTacs.Snssai)
+			continue
+		}
+		for _, tac := range plmnSnssaiTacs.Tacs {
+			newTai := models.Tai{
+				PlmnId: newPlmn,
+				Tac:    tac,
+			}
+			newSupportedTais = append(newSupportedTais, newTai)
+		}
+	}
+	newPlmnSnssaiList, newGuamiList = flattenPlmnSnssaiMap(newPlmnSupportItemsMap)
+	return newSupportedTais, newPlmnSnssaiList, newGuamiList
+}
+
+func flattenPlmnSnssaiMap(plmnSnssaiMap map[models.PlmnId]map[string]models.Snssai) ([]models.PlmnSnssai, []models.Guami) {
+	plmnSnssaiList := make([]models.PlmnSnssai, 0, len(plmnSnssaiMap))
+	newGuamiList := []models.Guami{}
+	for plmn, snssaiSet := range plmnSnssaiMap {
+		snssaiList := make([]models.Snssai, 0, len(snssaiSet))
+		for _, snssai := range snssaiSet {
+			snssaiList = append(snssaiList, snssai)
+		}
+		sortSNssaiList(snssaiList)
+		plmnSnssai := models.PlmnSnssai{
+			PlmnId:     plmn,
+			SNssaiList: snssaiList,
+		}
+		plmnSnssaiList = append(plmnSnssaiList, plmnSnssai)
+		newGuami := models.Guami{
+			PlmnId: models.PlmnIdNid{
+				Mcc: plmn.GetMcc(),
+				Mnc: plmn.GetMnc(),
+			},
+			AmfId: factory.AmfConfig.Configuration.AmfId,
+		}
+		newGuamiList = append(newGuamiList, newGuami)
+	}
+	sortPlmnSnssaiList(plmnSnssaiList)
+	sortGuamiList(newGuamiList)
+	return plmnSnssaiList, newGuamiList
+}
+
+func sortPlmnSnssaiList(plmnSnssaiList []models.PlmnSnssai) {
+	sort.Slice(plmnSnssaiList, func(i, j int) bool {
+		if plmnSnssaiList[i].PlmnId.GetMcc() != plmnSnssaiList[j].PlmnId.GetMcc() {
+			return plmnSnssaiList[i].PlmnId.GetMcc() < plmnSnssaiList[j].PlmnId.GetMcc()
+		}
+		if plmnSnssaiList[i].PlmnId.GetMnc() != plmnSnssaiList[j].PlmnId.GetMnc() {
+			return plmnSnssaiList[i].PlmnId.GetMnc() < plmnSnssaiList[j].PlmnId.GetMnc()
+		}
+		return false
+	})
+}
+
+func sortSNssaiList(snssaiList []models.Snssai) {
+	sort.Slice(snssaiList, func(i, j int) bool {
+		if snssaiList[i].Sst != snssaiList[j].Sst {
+			return snssaiList[i].Sst < snssaiList[j].Sst
+		}
+		iSd := snssaiList[i].GetSd()
+		jSd := snssaiList[j].GetSd()
+		if iSd == "" || jSd == "" {
+			if iSd == jSd {
+				return false
+			}
+			return jSd == ""
+		}
+		return iSd < jSd
+	})
+}
+
+func sortGuamiList(guamiList []models.Guami) {
+	sort.Slice(guamiList, func(i, j int) bool {
+		if guamiList[i].PlmnId.GetMcc() != guamiList[j].PlmnId.GetMcc() {
+			return guamiList[i].PlmnId.GetMcc() < guamiList[j].PlmnId.GetMcc()
+		}
+		if guamiList[i].PlmnId.GetMnc() != guamiList[j].PlmnId.GetMnc() {
+			return guamiList[i].PlmnId.GetMnc() < guamiList[j].PlmnId.GetMnc()
+		}
+		return false
+	})
 }

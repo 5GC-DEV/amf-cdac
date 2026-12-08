@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2022-present Intel Corporation
+// Copyright (c) 2022-present Intel Corporation
 // SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
 // Copyright 2019 free5GC.org
 //
@@ -8,11 +8,13 @@
 package context
 
 import (
+	ctxt "context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"reflect"
 	"regexp"
@@ -20,15 +22,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/nas-cdac/nasType"
-	"github.com/5GC-DEV/nas-cdac/security"
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/nas-cdac/v2/nasType"
+	"github.com/5GC-DEV/nas-cdac/v2/security"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/fsm"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
 	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/5GC-DEV/util-cdac/ueauth"
+	"github.com/bytedance/sonic"
 	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
 	"github.com/omec-project/amf/metrics"
@@ -67,12 +70,23 @@ const (
 )
 
 type AmfUe struct {
-	Mutex       sync.Mutex `json:"mutex,omitempty" yaml:"mutex" bson:"mutex,omitempty"`
-	StateMu     sync.RWMutex
-	SmctxlistMu sync.RWMutex
-	// Mutex sync.RWMutex `json:"-"`
+	// Mutex sync.Mutex `json:"mutex,omitempty" yaml:"mutex" bson:"mutex,omitempty"`
+	Mutex sync.Mutex `json:"-"`
+	// identityMu guards the UE identity fields (Supi/Pei/Gpsi/Tmsi/Guti and
+	// RegistrationType5GS) so they can be read safely from goroutines other than
+	// the one running the UE's NAS procedure (e.g. SBI handlers, logging). Use the
+	// Get*/Set* accessors below; do not touch those fields directly across
+	// goroutines. It is deliberately separate from Mutex (which guards RanUe/CM
+	// state) so an accessor can never self-deadlock against a Mutex holder.
+	identityMu sync.RWMutex `json:"-"`
 	/* the AMF which serving this AmfUe now */
-	ServingAMF *AMFContext `json:"servingAMF,omitempty"` // never nil
+	// Not persisted. It points at the process-wide AMF context, which init() sets on
+	// every UE, so serialising it wrote a copy of the whole singleton -- RanUePool,
+	// NfService, the subscription tables -- into each UE document, and restoring one
+	// decoded straight back into that live singleton: two restores at once are
+	// "fatal error: concurrent map writes", and one alone silently overwrites the
+	// running AMF's own state with a snapshot from whenever that UE was stored.
+	ServingAMF *AMFContext `json:"-"` // never nil
 
 	/* Gmm State */
 	State map[models.AccessType]*fsm.State `json:"-"`
@@ -85,8 +99,8 @@ type AmfUe struct {
 	RegistrationAcceptForNon3GPPAccess []byte                          `json:"registrationAcceptForNon3GPPAccess,omitempty"`
 	RetransmissionOfInitialNASMsg      bool                            `json:"retransmissionOfInitialNASMsg,omitempty"`
 	/* Used for AMF relocation */
-	TargetAmfProfile *models.NfProfile `json:"targetAmfProfile,omitempty"`
-	TargetAmfUri     string            `json:"targetAmfUri,omitempty"`
+	TargetAmfProfile *models.NFProfileDiscovery `json:"targetAmfProfile,omitempty"`
+	TargetAmfUri     string                     `json:"targetAmfUri,omitempty"`
 	/* Ue Identity*/
 	PlmnId              models.PlmnId `json:"plmnId,omitempty"`
 	Suci                string        `json:"suci,omitempty"`
@@ -113,7 +127,7 @@ type AmfUe struct {
 	NudmSDMUri                        string                                    `json:"nudmSDMUri,omitempty"`
 	SubscriptionDataValid             bool                                      `json:"subscriptionDataValid,omitempty"`
 	Reachability                      models.UeReachability                     `json:"reachability,omitempty"`
-	SubscribedData                    models.SubscribedData                     `json:"subscribedData,omitempty"`
+	SubscribedData                    models.AccessAndMobilitySubscriptionData  `json:"subscribedData,omitempty"`
 	SmfSelectionData                  *models.SmfSelectionSubscriptionData      `json:"smfSelectionData,omitempty"`
 	UeContextInSmfData                *models.UeContextInSmfData                `json:"ueContextInSmfData,omitempty"`
 	TraceData                         *models.TraceData                         `json:"traceData,omitempty"`
@@ -125,7 +139,7 @@ type AmfUe struct {
 	AusfId                            string                      `json:"ausfId,omitempty"`
 	AusfUri                           string                      `json:"ausfUri,omitempty"`
 	RoutingIndicator                  string                      `json:"routingIndicator,omitempty"`
-	AuthenticationCtx                 *models.UeAuthenticationCtx `json:"authenticationCtx,omitempty"`
+	AuthenticationCtx                 *models.UEAuthenticationCtx `json:"authenticationCtx,omitempty"`
 	AuthFailureCauseSynchFailureTimes int                         `json:"authFailureCauseSynchFailureTimes,omitempty"`
 	ABBA                              []uint8                     `json:"abba,omitempty"`
 	Kseaf                             string                      `json:"kseaf,omitempty"`
@@ -136,7 +150,7 @@ type AmfUe struct {
 	PolicyAssociationId          string                    `json:"policyAssociationId,omitempty"`
 	AmPolicyUri                  string                    `json:"amPolicyUri,omitempty"`
 	AmPolicyAssociation          *models.PolicyAssociation `json:"amPolicyAssociation,omitempty"`
-	RequestTriggerLocationChange bool                      `json:"requestTriggerLocationChange,omitempty"` // true if AmPolicyAssociation.Trigger contains RequestTrigger_LOC_CH
+	RequestTriggerLocationChange bool                      `json:"requestTriggerLocationChange,omitempty"` // true if AmPolicyAssociation.Trigger contains REQUESTTRIGGER_LOC_CH
 	ConfigurationUpdateMessage   []byte                    `json:"configurationUpdateMessage,omitempty"`
 	/* UeContextForHandover*/
 	HandoverNotifyUri string `json:"handoverNotifyUri,omitempty"`
@@ -220,41 +234,82 @@ type AmfUe struct {
 	ProducerLog *zap.SugaredLogger `json:"-"`
 }
 
+// serialisablePendingMessage copies a pending N1N2 message into a form that can be
+// stored and read back.
+//
+// Two things went wrong here before. It shared the live JsonData pointer and then
+// replaced its containers with empty ones, so storing a context **destroyed** the
+// pending message it was storing -- the copy-back that followed only ever copied the
+// empty container onto itself. And the empty containers it wrote carried empty 3GPP
+// enum values, which the strict decoders reject, so the whole stored context became
+// undecodable: the AMF reported a UE that was present in the database as absent, and
+// answered 404 to a request to page it.
+//
+// So: copy rather than share, and omit a container that has no content rather than
+// writing one the reader will refuse.
+func serialisablePendingMessage(pending *N1N2Message) *N1N2Message {
+	if pending == nil {
+		return nil
+	}
+
+	stored := *pending
+
+	if pending.Request.JsonData == nil {
+		return &stored
+	}
+
+	jsonData := *pending.Request.JsonData
+
+	jsonData.N1MessageContainer = nil
+	if src := pending.Request.JsonData.N1MessageContainer; src != nil && src.GetN1MessageClass() != "" {
+		container := *src
+		jsonData.N1MessageContainer = &container
+	}
+
+	jsonData.N2InfoContainer = nil
+	if src := pending.Request.JsonData.N2InfoContainer; src != nil && src.GetN2InformationClass() != "" {
+		container := *src
+		jsonData.N2InfoContainer = &container
+	}
+
+	stored.Request.JsonData = &jsonData
+
+	return &stored
+}
+
 func (ue *AmfUe) MarshalJSON() ([]byte, error) {
+	// The encoder walks maps that other goroutines write while holding this very
+	// mutex -- RanUe is written by AttachRanUe and DetachRanUe -- so marshalling them
+	// unguarded ends the process with "concurrent map iteration and map write", which
+	// takes every UE on this AMF with it. Being on the UE's own EventChannel
+	// goroutine is not protection: the writers run on other goroutines.
+	//
+	// Safe to take here: no caller holds it. StoreContextInDB is reached from the gmm
+	// and ngap handlers, context/db.go's own locking is a separate package-level
+	// mutex, and nothing in this function calls back into a method that locks.
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
 	type Alias AmfUe
 	stateVal := make(map[models.AccessType]string)
 	smCtxListVal := make(map[string]SmContext)
 	var ranUeNgapIDVal, amfUeNgapIDVal int64
 	var gnbId string
-	if ue.RanUe != nil && ue.RanUe[models.AccessType__3_GPP_ACCESS] != nil {
-		gnbId = ue.RanUe[models.AccessType__3_GPP_ACCESS].Ran.GnbId
-		if ue.RanUe[models.AccessType__3_GPP_ACCESS] != nil {
-			ranUeNgapIDVal = ue.RanUe[models.AccessType__3_GPP_ACCESS].RanUeNgapId
-			amfUeNgapIDVal = ue.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId
+	if ranUe := ue.RanUe[models.ACCESSTYPE__3_GPP_ACCESS]; ranUe != nil {
+		ranUeNgapIDVal = ranUe.RanUeNgapId
+		amfUeNgapIDVal = ranUe.AmfUeNgapId
+
+		// Guarded: a RanUe exists before it is attached to a RAN, and one restored from
+		// the database may have no live RAN at all. Storing such a context used to
+		// panic here.
+		if ranUe.Ran != nil {
+			gnbId = ranUe.Ran.GnbId
 		}
 	}
-	ue.StateMu.RLock()
 	for access, state := range ue.State {
 		stateVal[access] = string(state.Current())
 	}
-	ue.StateMu.RUnlock()
-	n1n2MsgVal := N1N2Message{}
-	if ue.N1N2Message != nil {
-		n1n2MsgVal = *ue.N1N2Message
-		n1n2MsgVal.Request = ue.N1N2Message.Request
-		n1n2MsgVal.Request.JsonData = &models.N1N2MessageTransferReqData{}
-		if ue.N1N2Message.Request.JsonData != nil {
-			n1n2MsgVal.Request.JsonData = ue.N1N2Message.Request.JsonData
-			n1n2MsgVal.Request.JsonData.N1MessageContainer = &models.N1MessageContainer{}
-			n1n2MsgVal.Request.JsonData.N2InfoContainer = &models.N2InfoContainer{}
-			if ue.N1N2Message.Request.JsonData.N1MessageContainer != nil {
-				*n1n2MsgVal.Request.JsonData.N1MessageContainer = *ue.N1N2Message.Request.JsonData.N1MessageContainer
-			}
-			if ue.N1N2Message.Request.JsonData.N2InfoContainer != nil {
-				*n1n2MsgVal.Request.JsonData.N2InfoContainer = *ue.N1N2Message.Request.JsonData.N2InfoContainer
-			}
-		}
-	}
+	n1n2MsgPtr := serialisablePendingMessage(ue.N1N2Message)
 
 	ue.SmContextList.Range(func(key, val interface{}) bool {
 		smContext := val.(*SmContext)
@@ -272,9 +327,7 @@ func (ue *AmfUe) MarshalJSON() ([]byte, error) {
 		newSmCtx.SetNsInstance(smContext.NsInstance())
 
 		pduSessIdStr := strconv.FormatInt(int64(pduSessId), 10)
-		ue.SmctxlistMu.RLock()
 		smCtxListVal[pduSessIdStr] = *newSmCtx
-		ue.SmctxlistMu.RUnlock()
 		return true
 	})
 
@@ -285,11 +338,11 @@ func (ue *AmfUe) MarshalJSON() ([]byte, error) {
 		DLCount:     ue.DLCount.Get(),
 		RanUeNgapId: ranUeNgapIDVal,
 		AmfUeNgapId: amfUeNgapIDVal,
-		N1N2Message: n1n2MsgVal,
+		N1N2Message: n1n2MsgPtr,
 		RanId:       gnbId,
 	}
 
-	return json.Marshal(&struct {
+	return sonic.Marshal(&struct {
 		CustomAmfUe CustomFieldsAmfUe `json:"customFieldsAmfUe"`
 		*Alias
 	}{
@@ -306,7 +359,7 @@ func (ue *AmfUe) UnmarshalJSON(data []byte) error {
 	}{
 		Alias: (*Alias)(ue),
 	}
-	if err := json.Unmarshal(data, &auxCustom); err != nil {
+	if err := sonic.Unmarshal(data, &auxCustom); err != nil {
 		logger.ContextLog.Errorln("AMFUe Unmarshal failed : ", err)
 		return err
 	}
@@ -316,7 +369,7 @@ func (ue *AmfUe) UnmarshalJSON(data []byte) error {
 	if !ok {
 		logger.ContextLog.Warnln("Ran Connection is not Exist with GnbID: ", aux.RanId)
 	}
-	ue.StateMu.RLock()
+
 	for index, states := range aux.State {
 		ue.State[index] = fsm.NewState(fsm.StateType(states))
 		if ue.RanUe[index] == nil {
@@ -326,11 +379,11 @@ func (ue *AmfUe) UnmarshalJSON(data []byte) error {
 		ue.RanUe[index].AmfUeNgapId = aux.AmfUeNgapId
 		ue.RanUe[index].Log = logger.NgapLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ue.RanUe[index].AmfUeNgapId))
 		if ran != nil {
-			// ran.RanUeList = append(ran.RanUeList, ue.RanUe[index])
+			// ran.RanUeList[ue.RanUe[index].RanUeNgapId] = ue.RanUe[index]
 			ue.RanUe[index].Ran = ran
 		}
 	}
-	ue.StateMu.RUnlock()
+
 	for key, val := range aux.SmCtxList {
 		keyVal, err := strconv.ParseInt(key, 10, 32)
 		if err != nil {
@@ -344,7 +397,7 @@ func (ue *AmfUe) UnmarshalJSON(data []byte) error {
 	sqn = uint8(aux.DLCount & 0x000000ff)
 	overflow = uint16((aux.DLCount & 0x00ffff00) >> 8)
 	ue.DLCount.Set(overflow, sqn)
-	ue.N1N2Message = &aux.N1N2Message
+	ue.N1N2Message = aux.N1N2Message
 	return nil
 }
 
@@ -372,6 +425,7 @@ type NasMsg struct {
 	AnType        models.AccessType
 	NasMsg        []byte
 	ProcedureCode int64
+	Context       ctxt.Context
 }
 
 type NgapMsg struct {
@@ -406,13 +460,66 @@ type AmfUeEventSubscription struct {
 	Timestamp         time.Time
 	AnyUe             bool
 	RemainReports     *int32
-	EventSubscription *models.AmfEventSubscription
+	EventSubscription *models.ExtAmfEventSubscription
 }
 
 type N1N2Message struct {
 	Request     models.N1N2MessageTransferRequest
 	Status      models.N1N2MessageTransferCause
 	ResourceUri string
+	// N1Msg and N2Info hold the payloads as they were when the message was stored.
+	// Request's binary fields are readers that the transfer procedure has already
+	// drained, so reading them again yields nothing at all -- and no error.
+	N1Msg  []byte
+	N2Info []byte
+}
+
+// Payloads returns the N1 message and N2 information of a pending message.
+//
+// The bytes captured at storage time are authoritative. Reading Request's binary
+// fields again returns zero bytes and no error, because the transfer procedure
+// consumed them before storing the message: that is how a paged UE came back and
+// received a PDU Session Resource Setup carrying an empty transfer, leaving it
+// connected with no user plane and nothing in the log to say why. Reading the
+// fields is kept as a fallback for a message that predates the captured bytes,
+// and a container declared without content is now an error rather than an empty
+// item on the wire.
+func (m *N1N2Message) Payloads() ([]byte, []byte, error) {
+	n1Msg, n2Info := m.N1Msg, m.N2Info
+
+	if len(n1Msg) == 0 {
+		if f := m.Request.GetBinaryDataN1Message(); f != nil {
+			b, err := io.ReadAll(f)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read stored N1 message: %w", err)
+			}
+
+			n1Msg = b
+		}
+	}
+
+	if len(n2Info) == 0 {
+		if f := m.Request.GetBinaryDataN2Information(); f != nil {
+			b, err := io.ReadAll(f)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read stored N2 information: %w", err)
+			}
+
+			n2Info = b
+		}
+	}
+
+	if reqData := m.Request.JsonData; reqData != nil {
+		if reqData.HasN1MessageContainer() && len(n1Msg) == 0 {
+			return nil, nil, errors.New("N1MessageContainer present but BinaryDataN1Message is missing")
+		}
+
+		if reqData.HasN2InfoContainer() && len(n2Info) == 0 {
+			return nil, nil, errors.New("N2InfoContainer present but BinaryDataN2Information is missing")
+		}
+	}
+
+	return n1Msg, n2Info, nil
 }
 
 type OnGoingProcedureWithPrio struct {
@@ -453,8 +560,8 @@ type NGRANCGI struct {
 func (ue *AmfUe) init() {
 	ue.ServingAMF = AMF_Self()
 	ue.State = make(map[models.AccessType]*fsm.State)
-	ue.State[models.AccessType__3_GPP_ACCESS] = fsm.NewState(Deregistered)
-	ue.State[models.AccessType_NON_3_GPP_ACCESS] = fsm.NewState(Deregistered)
+	ue.State[models.ACCESSTYPE__3_GPP_ACCESS] = fsm.NewState(Deregistered)
+	ue.State[models.ACCESSTYPE_NON_3_GPP_ACCESS] = fsm.NewState(Deregistered)
 	ue.UnauthenticatedSupi = true
 	ue.EventSubscriptionsInfo = make(map[string]*AmfUeEventSubscription)
 	ue.RanUe = make(map[models.AccessType]*RanUe)
@@ -464,44 +571,205 @@ func (ue *AmfUe) init() {
 	ue.N1N2MessageIDGenerator = idgenerator.NewGenerator(1, 2147483647)
 	ue.N1N2MessageSubscribeIDGenerator = idgenerator.NewGenerator(1, 2147483647)
 	ue.OnGoing = make(map[models.AccessType]*OnGoingProcedureWithPrio)
-	ue.OnGoing[models.AccessType_NON_3_GPP_ACCESS] = new(OnGoingProcedureWithPrio)
-	ue.OnGoing[models.AccessType_NON_3_GPP_ACCESS].Procedure = OnGoingProcedureNothing
-	ue.OnGoing[models.AccessType__3_GPP_ACCESS] = new(OnGoingProcedureWithPrio)
-	ue.OnGoing[models.AccessType__3_GPP_ACCESS].Procedure = OnGoingProcedureNothing
+	ue.OnGoing[models.ACCESSTYPE_NON_3_GPP_ACCESS] = new(OnGoingProcedureWithPrio)
+	ue.OnGoing[models.ACCESSTYPE_NON_3_GPP_ACCESS].Procedure = OnGoingProcedureNothing
+	ue.OnGoing[models.ACCESSTYPE__3_GPP_ACCESS] = new(OnGoingProcedureWithPrio)
+	ue.OnGoing[models.ACCESSTYPE__3_GPP_ACCESS].Procedure = OnGoingProcedureNothing
 	ue.ReleaseCause = make(map[models.AccessType]*CauseAll)
 	ue.AmfInstanceName = os.Getenv("HOSTNAME")
 	ue.AmfInstanceIp = os.Getenv("POD_IP")
 	// ue.TransientInfo = make(chan AmfUeTransientInfo, 10)
+	ue.GmmLog = logger.GmmLog
+	ue.NASLog = logger.NasLog
+	ue.TxLog = logger.GmmLog
+	ue.ProducerLog = logger.ProducerLog
+}
+
+// UeIdentity is a consistent snapshot of a UE's identity fields, taken under
+// identityMu. Consumers running on a goroutine other than the UE's NAS procedure
+// (SBI handlers, logging, the LI start-of-interception scan, …) must read the
+// identity via IdentitySnapshot or the Get* accessors rather than touching the
+// fields directly, which races the NAS writers (Set* accessors).
+type UeIdentity struct {
+	Supi                string
+	Pei                 string
+	Gpsi                string
+	Guti                string
+	Tmsi                int32
+	RegistrationType5GS uint8
+}
+
+// IdentitySnapshot returns a consistent copy of ue's identity fields.
+func (ue *AmfUe) IdentitySnapshot() UeIdentity {
+	ue.identityMu.RLock()
+	defer ue.identityMu.RUnlock()
+	return UeIdentity{
+		Supi:                ue.Supi,
+		Pei:                 ue.Pei,
+		Gpsi:                ue.Gpsi,
+		Guti:                ue.Guti,
+		Tmsi:                ue.Tmsi,
+		RegistrationType5GS: ue.RegistrationType5GS,
+	}
+}
+
+// Identity-field accessors. Reads take a shared lock; writes take an exclusive
+// lock. They guard only the identity fields via identityMu and never take
+// ue.Mutex, so they are safe to call from code already holding ue.Mutex.
+
+func (ue *AmfUe) GetSupi() string {
+	ue.identityMu.RLock()
+	defer ue.identityMu.RUnlock()
+	return ue.Supi
+}
+
+func (ue *AmfUe) GetPei() string { ue.identityMu.RLock(); defer ue.identityMu.RUnlock(); return ue.Pei }
+
+func (ue *AmfUe) GetGpsi() string {
+	ue.identityMu.RLock()
+	defer ue.identityMu.RUnlock()
+	return ue.Gpsi
+}
+
+func (ue *AmfUe) GetGuti() string {
+	ue.identityMu.RLock()
+	defer ue.identityMu.RUnlock()
+	return ue.Guti
+}
+
+func (ue *AmfUe) GetTmsi() int32 {
+	ue.identityMu.RLock()
+	defer ue.identityMu.RUnlock()
+	return ue.Tmsi
+}
+
+func (ue *AmfUe) GetRegistrationType5GS() uint8 {
+	ue.identityMu.RLock()
+	defer ue.identityMu.RUnlock()
+	return ue.RegistrationType5GS
+}
+
+func (ue *AmfUe) SetSupi(v string) { ue.identityMu.Lock(); ue.Supi = v; ue.identityMu.Unlock() }
+func (ue *AmfUe) SetPei(v string)  { ue.identityMu.Lock(); ue.Pei = v; ue.identityMu.Unlock() }
+func (ue *AmfUe) SetGpsi(v string) { ue.identityMu.Lock(); ue.Gpsi = v; ue.identityMu.Unlock() }
+func (ue *AmfUe) SetGuti(v string) { ue.identityMu.Lock(); ue.Guti = v; ue.identityMu.Unlock() }
+func (ue *AmfUe) SetTmsi(v int32)  { ue.identityMu.Lock(); ue.Tmsi = v; ue.identityMu.Unlock() }
+
+func (ue *AmfUe) SetRegistrationType5GS(v uint8) {
+	ue.identityMu.Lock()
+	ue.RegistrationType5GS = v
+	ue.identityMu.Unlock()
 }
 
 func (ue *AmfUe) CmConnect(anType models.AccessType) bool {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
 	if _, ok := ue.RanUe[anType]; !ok {
 		return false
 	}
 	return true
 }
 
+// HasLiveRanConnection reports whether an N2 message for this UE can actually reach a
+// RAN node right now.
+//
+// This is a narrower question than CmConnect, which answers "is this UE associated
+// over this access type" and is used for lookups where a stale RanUe is acceptable --
+// GetAnType is one such caller.
+//
+// A record of a past connection is not a connection. A context restored from the
+// database carries a RanUe, and that RanUe carries an AmfRan, but only the fields that
+// survive serialisation: Conn and Amf2RanMsgChan are json:"-" and come back nil, as
+// does the logger. Treating that as connected sent N2 messages into an association
+// that no longer existed, panicked in the send path on the nil logger, had the panic
+// swallowed by a recover that blamed the gNB, and still answered the SMF as though the
+// message had gone -- so an idle UE stayed unreachable after every AMF restart,
+// because nothing ever paged it.
+func (ue *AmfUe) HasLiveRanConnection(anType models.AccessType) bool {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ranUe, ok := ue.RanUe[anType]
+	if !ok || ranUe == nil || ranUe.Ran == nil {
+		return false
+	}
+
+	// Under SCTP load balancing the AMF holds no socket of its own: messages leave
+	// through a channel, so Conn being nil means nothing there and the channel is what
+	// has to exist.
+	if AMF_Self().EnableSctpLb {
+		return ranUe.Ran.Amf2RanMsgChan != nil
+	}
+
+	return ranUe.Ran.Conn != nil
+}
+
 func (ue *AmfUe) CmIdle(anType models.AccessType) bool {
 	return !ue.CmConnect(anType)
 }
 
+// UsesExtendedNasSmTimers reports whether this UE's access warrants the extended NAS session
+// management timer values, which the AMF signals to the SMF as ExtendedNasSmTimerInd.
+//
+// TS 24.501 table 10.3.2 (Timers of 5GS session management - SMF side) carries the satellite
+// values, and its NOTE 5 names only NR(MEO) and NR(GEO). Subclause 4.23.4 is what sends the SMF to
+// that table when the AMF indicates extended timers; the RAT types are named by the note, not by
+// the subclause.
+//
+// This is deliberately narrower than IsNtn, which is true for NR(LEO) and NR(OTHER_SAT) as well: at
+// 600 to 1200 km a LEO round trip is tens of milliseconds, so the base timer values are conformant
+// there and extending them would delay every recovery for no reason. NR(OTHER_SAT) is unnamed by
+// that note and takes the base values by the letter of the specification.
+//
+// The orbit reaches ue.RatType at registration, upgraded from the RATInformation the serving RAN
+// advertised for the TAC at NGSetup. Where a RAN advertises nothing — which is every RAN in
+// reach at the time of writing — RatType stays generic NR and this is false, so the deployment
+// runs on configured timer values rather than on a signalled indication.
+func (ue *AmfUe) UsesExtendedNasSmTimers() bool {
+	switch ue.RatType {
+	case models.RATTYPE_NR_MEO, models.RATTYPE_NR_GEO:
+		return true
+	}
+	return false
+}
+
+// IsNtn reports whether the UE is currently being served over NR
+// Non-Terrestrial access, based on the Rel-18 RatType set during
+// registration (see HandleRegistrationRequest).
+func (ue *AmfUe) IsNtn() bool {
+	switch ue.RatType {
+	case models.RATTYPE_NR_LEO, models.RATTYPE_NR_MEO, models.RATTYPE_NR_GEO, models.RATTYPE_NR_OTHER_SAT:
+		return true
+	}
+	return false
+}
+
 func (ue *AmfUe) Remove() {
+	ue.Mutex.Lock()
+	ranUes := make([]*RanUe, 0, len(ue.RanUe))
 	for _, ranUe := range ue.RanUe {
+		ranUes = append(ranUes, ranUe)
+	}
+	ue.Mutex.Unlock()
+
+	for _, ranUe := range ranUes {
 		if err := ranUe.Remove(); err != nil {
 			logger.ContextLog.Errorf("Remove RanUe error: %v", err)
 		}
 	}
 
+	tmsi := ue.GetTmsi()
 	if AMF_Self().EnableDbStore {
-		if err := AMF_Self().Drsm.ReleaseInt32ID(ue.Tmsi); err != nil {
+		if err := AMF_Self().Drsm.ReleaseInt32ID(tmsi); err != nil {
 			logger.ContextLog.Errorf("error releasing RanUe: %v", err)
 		}
 	} else {
-		tmsiGenerator.FreeID(int64(ue.Tmsi))
+		tmsiGenerator.FreeID(int64(tmsi))
 	}
 
-	if len(ue.Supi) > 0 {
-		AMF_Self().UePool.Delete(ue.Supi)
+	if supi := ue.GetSupi(); len(supi) > 0 {
+		AMF_Self().UePool.Delete(supi)
 		count := 0
 		AMF_Self().UePool.Range(func(key, value interface{}) bool {
 			count++
@@ -517,28 +785,52 @@ func (ue *AmfUe) Remove() {
 func (ue *AmfUe) DetachRanUe(anType models.AccessType) {
 	ue.Mutex.Lock()
 	defer ue.Mutex.Unlock()
+
 	delete(ue.RanUe, anType)
+}
+
+func (ue *AmfUe) GetRanUe(anType models.AccessType) *RanUe {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	return ue.RanUe[anType]
 }
 
 func (ue *AmfUe) AttachRanUe(ranUe *RanUe) {
 	/* detach any RanUe associated to it */
-	oldRanUe := ue.RanUe[ranUe.Ran.AnType]
-	ue.RanUe[ranUe.Ran.AnType] = ranUe
-	ranUe.AmfUe = ue
+	anType := ranUe.Ran.AnType
+	ue.Mutex.Lock()
+	oldRanUe := ue.RanUe[anType]
+	if oldRanUe == ranUe {
+		ranUe.SetAmfUe(ue)
+		ue.updateAttachedRanUeLogs(ranUe)
+		ue.Mutex.Unlock()
 
-	go func() {
-		time.Sleep(time.Second * 2)
-		if oldRanUe != nil {
-			// Modified to detach the old RanUe without affecting the current AmfUe
-			// TODO:The scenario of testing with different gNBs for the same UE has not been conducted.
-			if oldRanUe != ranUe {
-				oldRanUe.AmfUe = nil
-				logger.ContextLog.Info("Detached UeContext from OldRanUe")
+		return
+	}
+	ue.RanUe[anType] = ranUe
+	ranUe.SetAmfUe(ue)
+	// Under the same lock as the RanUe map: the loggers carry the NGAP id of the RanUe
+	// just attached, and methods holding this lock log through them.
+	ue.updateAttachedRanUeLogs(ranUe)
+	ue.Mutex.Unlock()
+
+	if oldRanUe != nil {
+		go func(oldRanUe, newRanUe *RanUe, anType models.AccessType) {
+			time.Sleep(time.Second * 2)
+
+			ue.Mutex.Lock()
+			defer ue.Mutex.Unlock()
+
+			if oldRanUe.GetAmfUe() == ue && ue.RanUe[anType] == newRanUe {
+				logger.ContextLog.Infof("detached UeContext from OldRanUe %v", oldRanUe.AmfUeNgapId)
+				oldRanUe.DetachAmfUe()
 			}
-			// Modification END
-		}
-	}()
+		}(oldRanUe, ranUe, anType)
+	}
+}
 
+func (ue *AmfUe) updateAttachedRanUeLogs(ranUe *RanUe) {
 	// set log information
 	ue.NASLog = logger.NasLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ranUe.AmfUeNgapId))
 	ue.GmmLog = logger.GmmLog.With(logger.FieldAmfUeNgapID, fmt.Sprintf("AMF_UE_NGAP_ID:%d", ranUe.AmfUeNgapId))
@@ -546,28 +838,28 @@ func (ue *AmfUe) AttachRanUe(ranUe *RanUe) {
 }
 
 func (ue *AmfUe) GetAnType() models.AccessType {
-	if ue.CmConnect(models.AccessType__3_GPP_ACCESS) {
-		return models.AccessType__3_GPP_ACCESS
-	} else if ue.CmConnect(models.AccessType_NON_3_GPP_ACCESS) {
-		return models.AccessType_NON_3_GPP_ACCESS
+	if ue.CmConnect(models.ACCESSTYPE__3_GPP_ACCESS) {
+		return models.ACCESSTYPE__3_GPP_ACCESS
+	} else if ue.CmConnect(models.ACCESSTYPE_NON_3_GPP_ACCESS) {
+		return models.ACCESSTYPE_NON_3_GPP_ACCESS
 	}
 	return ""
 }
 
 func (ue *AmfUe) GetCmInfo() (cmInfos []models.CmInfo) {
 	var cmInfo models.CmInfo
-	cmInfo.AccessType = models.AccessType__3_GPP_ACCESS
+	cmInfo.AccessType = models.ACCESSTYPE__3_GPP_ACCESS
 	if ue.CmConnect(cmInfo.AccessType) {
-		cmInfo.CmState = models.CmState_CONNECTED
+		cmInfo.CmState = models.CMSTATE_CONNECTED
 	} else {
-		cmInfo.CmState = models.CmState_IDLE
+		cmInfo.CmState = models.CMSTATE_IDLE
 	}
 	cmInfos = append(cmInfos, cmInfo)
-	cmInfo.AccessType = models.AccessType_NON_3_GPP_ACCESS
+	cmInfo.AccessType = models.ACCESSTYPE_NON_3_GPP_ACCESS
 	if ue.CmConnect(cmInfo.AccessType) {
-		cmInfo.CmState = models.CmState_CONNECTED
+		cmInfo.CmState = models.CMSTATE_CONNECTED
 	} else {
-		cmInfo.CmState = models.CmState_IDLE
+		cmInfo.CmState = models.CMSTATE_IDLE
 	}
 	cmInfos = append(cmInfos, cmInfo)
 	return
@@ -575,14 +867,14 @@ func (ue *AmfUe) GetCmInfo() (cmInfos []models.CmInfo) {
 
 func (ue *AmfUe) InAllowedNssai(targetSNssai models.Snssai, anType models.AccessType) bool {
 	for _, allowedSnssai := range ue.AllowedNssai[anType] {
-		if reflect.DeepEqual(*allowedSnssai.AllowedSnssai, targetSNssai) {
+		if reflect.DeepEqual(allowedSnssai.AllowedSnssai, targetSNssai) {
 			return true
 		}
 	}
 	return false
 }
 
-func (ue *AmfUe) InSubscribedNssai(targetSNssai *models.Snssai) bool {
+func (ue *AmfUe) InSubscribedNssai(targetSNssai models.Snssai) bool {
 	logger.ContextLog.Debug("ue.SubscribedNssai", ue.SubscribedNssai)
 	for _, sNssai := range ue.SubscribedNssai {
 		logger.ContextLog.Info("sst:", sNssai.SubscribedSnssai.Sst, ", sd:", sNssai.SubscribedSnssai.Sd, "in core")
@@ -590,7 +882,7 @@ func (ue *AmfUe) InSubscribedNssai(targetSNssai *models.Snssai) bool {
 		if sNssai.SubscribedSnssai.Sst == targetSNssai.Sst &&
 			sNssai.SubscribedSnssai.Sd == targetSNssai.Sd {
 			return true
-		} else if sNssai.SubscribedSnssai.Sst == targetSNssai.Sst && targetSNssai.Sd == "" {
+		} else if sNssai.SubscribedSnssai.Sst == targetSNssai.Sst && targetSNssai.Sd == nil {
 			targetSNssai.Sd = sNssai.SubscribedSnssai.Sd
 			return true
 		}
@@ -600,7 +892,7 @@ func (ue *AmfUe) InSubscribedNssai(targetSNssai *models.Snssai) bool {
 
 func (ue *AmfUe) GetNsiInformationFromSnssai(anType models.AccessType, snssai models.Snssai) *models.NsiInformation {
 	for _, allowedSnssai := range ue.AllowedNssai[anType] {
-		if reflect.DeepEqual(*allowedSnssai.AllowedSnssai, snssai) {
+		if reflect.DeepEqual(allowedSnssai.AllowedSnssai, snssai) {
 			// TODO: select NsiInformation based on operator policy
 			if len(allowedSnssai.NsiInformationList) != 0 {
 				return &allowedSnssai.NsiInformationList[0]
@@ -620,9 +912,9 @@ func (ue *AmfUe) TaiListInRegistrationArea(taiList []models.Tai, accessType mode
 }
 
 func (ue *AmfUe) HasWildCardSubscribedDNN() bool {
-	for _, snssaiInfo := range ue.SmfSelectionData.SubscribedSnssaiInfos {
+	for _, snssaiInfo := range ue.SmfSelectionData.GetSubscribedSnssaiInfos() {
 		for _, dnnInfo := range snssaiInfo.DnnInfos {
-			if dnnInfo.Dnn == "*" {
+			if *dnnInfo.GetDnn().String == "*" {
 				return true
 			}
 		}
@@ -630,17 +922,15 @@ func (ue *AmfUe) HasWildCardSubscribedDNN() bool {
 	return false
 }
 
+// supiRegexp is pre-compiled once; DerivateKamf is called on every authentication.
+var supiRegexp = regexp.MustCompile("(?:imsi|supi)-([0-9]{5,15})")
+
 func (ue *AmfUe) SecurityContextIsValid() bool {
 	return ue.SecurityContextAvailable && ue.NgKsi.Ksi != nasMessage.NasKeySetIdentifierNoKeyIsAvailable && !ue.MacFailed
 }
 
 // Kamf Derivation function defined in TS 33.501 Annex A.7
 func (ue *AmfUe) DerivateKamf() {
-	supiRegexp, err := regexp.Compile("(?:imsi|supi)-([0-9]{5,15})")
-	if err != nil {
-		logger.ContextLog.Error(err)
-		return
-	}
 	groups := supiRegexp.FindStringSubmatch(ue.Supi)
 	if groups == nil {
 		logger.NasLog.Errorln("supi is not correct")
@@ -705,7 +995,7 @@ func (ue *AmfUe) DerivateAnKey(anType models.AccessType) {
 	P0 := make([]byte, 4)
 	binary.BigEndian.PutUint32(P0, ue.ULCount.Get())
 	L0 := ueauth.KDFLen(P0)
-	if anType == models.AccessType_NON_3_GPP_ACCESS {
+	if anType == models.ACCESSTYPE_NON_3_GPP_ACCESS {
 		accessType = security.AccessTypeNon3GPP
 	}
 	P1 := []byte{accessType}
@@ -749,9 +1039,9 @@ func (ue *AmfUe) DerivateNH(syncInput []byte) {
 func (ue *AmfUe) UpdateSecurityContext(anType models.AccessType) {
 	ue.DerivateAnKey(anType)
 	switch anType {
-	case models.AccessType__3_GPP_ACCESS:
+	case models.ACCESSTYPE__3_GPP_ACCESS:
 		ue.DerivateNH(ue.Kgnb)
-	case models.AccessType_NON_3_GPP_ACCESS:
+	case models.ACCESSTYPE_NON_3_GPP_ACCESS:
 		ue.DerivateNH(ue.Kn3iwf)
 	}
 	ue.NCC = 1
@@ -760,7 +1050,6 @@ func (ue *AmfUe) UpdateSecurityContext(anType models.AccessType) {
 func (ue *AmfUe) UpdateNH() {
 	// NCC valid range is 0–7
 	ue.NCC = (ue.NCC + 1) % 8
-	logger.ContextLog.Debug("NCC: %d", ue.NCC)
 	ue.DerivateNH(ue.NH)
 }
 
@@ -808,7 +1097,7 @@ func (ue *AmfUe) SelectSecurityAlg(intOrder, encOrder []uint8) {
 // this is clearing the transient data of registration request, this is called entrypoint of Deregistration and Registration state
 func (ue *AmfUe) ClearRegistrationRequestData(accessType models.AccessType) {
 	ue.RegistrationRequest = nil
-	ue.RegistrationType5GS = 0
+	ue.SetRegistrationType5GS(0)
 	ue.IdentityTypeUsedForRegistration = 0
 	ue.AuthFailureCauseSynchFailureTimes = 0
 	ue.ServingAmfChanged = false
@@ -823,6 +1112,9 @@ func (ue *AmfUe) ClearRegistrationRequestData(accessType models.AccessType) {
 
 // this method called when we are reusing the same uecontext during the registration procedure
 func (ue *AmfUe) ClearRegistrationData() {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
 	// Allowed Nssai should be cleared first as it is a new Registration
 	ue.SubscribedNssai = nil
 	ue.AllowedNssai = make(map[models.AccessType][]models.AllowedSnssai)
@@ -834,7 +1126,84 @@ func (ue *AmfUe) ClearRegistrationData() {
 	})
 }
 
+// The maps below are serialised whenever a UE context is persisted, and the
+// encoder reads them from whichever goroutine calls StoreContextInDB. Writing them
+// from another goroutine at the same time is a fatal runtime error -- "concurrent
+// map read and map write" -- which ends the process and every UE on this AMF, not
+// just the procedure that was running. Both sides therefore go through ue.Mutex:
+// MarshalJSON takes it to read, and these take it to write.
+//
+// They are deliberately small: no SBI call or channel send belongs inside them.
+
+// SetAllowedNssai replaces the allowed NSSAI for one access type.
+func (ue *AmfUe) SetAllowedNssai(anType models.AccessType, allowed []models.AllowedSnssai) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ue.AllowedNssai[anType] = allowed
+}
+
+// AppendAllowedNssai adds one entry to the allowed NSSAI of an access type.
+func (ue *AmfUe) AppendAllowedNssai(anType models.AccessType, allowed models.AllowedSnssai) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ue.AllowedNssai[anType] = append(ue.AllowedNssai[anType], allowed)
+}
+
+// SetReleaseCause records why an access is being released, or clears it with nil.
+func (ue *AmfUe) SetReleaseCause(anType models.AccessType, cause *CauseAll) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ue.ReleaseCause[anType] = cause
+}
+
+// SetRegistrationArea replaces the registration area of an access type.
+func (ue *AmfUe) SetRegistrationArea(anType models.AccessType, area []models.Tai) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ue.RegistrationArea[anType] = area
+}
+
+// AppendRegistrationArea adds one TAI to the registration area of an access type.
+func (ue *AmfUe) AppendRegistrationArea(anType models.AccessType, tai models.Tai) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ue.RegistrationArea[anType] = append(ue.RegistrationArea[anType], tai)
+}
+
+// RegistrationAreaLen reports how many TAIs an access type has, for callers that
+// only need the count and would otherwise read the map unguarded.
+func (ue *AmfUe) RegistrationAreaLen(anType models.AccessType) int {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	return len(ue.RegistrationArea[anType])
+}
+
+// SetEventSubscription stores an event-exposure subscription.
+func (ue *AmfUe) SetEventSubscription(id string, subscription *AmfUeEventSubscription) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	ue.EventSubscriptionsInfo[id] = subscription
+}
+
+// DeleteEventSubscription removes an event-exposure subscription.
+func (ue *AmfUe) DeleteEventSubscription(id string) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
+	delete(ue.EventSubscriptionsInfo, id)
+}
+
 func (ue *AmfUe) SetOnGoing(anType models.AccessType, onGoing *OnGoingProcedureWithPrio) {
+	ue.Mutex.Lock()
+	defer ue.Mutex.Unlock()
+
 	prevOnGoing := ue.OnGoing[anType]
 	ue.OnGoing[anType] = onGoing
 	ue.GmmLog.Debugf("OnGoing[%s]->[%s] PPI[%d]->[%d]", prevOnGoing.Procedure, onGoing.Procedure,
@@ -851,64 +1220,62 @@ func (ue *AmfUe) RemoveAmPolicyAssociation() {
 }
 
 func (ue *AmfUe) CopyDataFromUeContextModel(ueContext models.UeContext) {
-	if ueContext.Supi != "" {
-		ue.Supi = ueContext.Supi
-		ue.UnauthenticatedSupi = ueContext.SupiUnauthInd
+	if ueContext.GetSupi() != "" {
+		ue.SetSupi(ueContext.GetSupi())
+		ue.UnauthenticatedSupi = ueContext.GetSupiUnauthInd()
 	}
 
-	if ueContext.Pei != "" {
-		ue.Pei = ueContext.Pei
+	if ueContext.GetPei() != "" {
+		ue.SetPei(ueContext.GetPei())
 	}
 
-	if ueContext.UdmGroupId != "" {
-		ue.UdmGroupId = ueContext.UdmGroupId
+	if ueContext.GetUdmGroupId() != "" {
+		ue.UdmGroupId = ueContext.GetUdmGroupId()
 	}
 
-	if ueContext.AusfGroupId != "" {
-		ue.AusfGroupId = ueContext.AusfGroupId
+	if ueContext.GetAusfGroupId() != "" {
+		ue.AusfGroupId = ueContext.GetAusfGroupId()
 	}
 
-	if ueContext.RoutingIndicator != "" {
-		ue.RoutingIndicator = ueContext.RoutingIndicator
+	if ueContext.GetRoutingIndicator() != "" {
+		ue.RoutingIndicator = ueContext.GetRoutingIndicator()
 	}
 
 	if ueContext.SubUeAmbr != nil {
 		if ue.AccessAndMobilitySubscriptionData == nil {
-			ue.AccessAndMobilitySubscriptionData = new(models.AccessAndMobilitySubscriptionData)
+			ue.AccessAndMobilitySubscriptionData = models.NewAccessAndMobilitySubscriptionData()
 		}
-		if ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr == nil {
-			ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr = new(models.AmbrRm)
+		if !ue.AccessAndMobilitySubscriptionData.HasSubscribedUeAmbr() {
+			ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr = models.NewAmbrWithDefaults()
+		} else {
+			ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr = ueContext.SubUeAmbr
 		}
-
-		subAmbr := ue.AccessAndMobilitySubscriptionData.SubscribedUeAmbr
-		subAmbr.Uplink = ueContext.SubUeAmbr.Uplink
-		subAmbr.Downlink = ueContext.SubUeAmbr.Downlink
 	}
 
-	if ueContext.SubRfsp != 0 {
+	if ueContext.GetSubRfsp() != 0 {
 		if ue.AccessAndMobilitySubscriptionData == nil {
-			ue.AccessAndMobilitySubscriptionData = new(models.AccessAndMobilitySubscriptionData)
+			ue.AccessAndMobilitySubscriptionData = models.NewAccessAndMobilitySubscriptionData()
 		}
-		ue.AccessAndMobilitySubscriptionData.RfspIndex = ueContext.SubRfsp
+		ue.AccessAndMobilitySubscriptionData.SetRfspIndex(ueContext.GetSubRfsp())
 	}
 
 	if len(ueContext.RestrictedRatList) > 0 {
 		if ue.AccessAndMobilitySubscriptionData == nil {
-			ue.AccessAndMobilitySubscriptionData = new(models.AccessAndMobilitySubscriptionData)
+			ue.AccessAndMobilitySubscriptionData = models.NewAccessAndMobilitySubscriptionData()
 		}
 		ue.AccessAndMobilitySubscriptionData.RatRestrictions = ueContext.RestrictedRatList
 	}
 
 	if len(ueContext.ForbiddenAreaList) > 0 {
 		if ue.AccessAndMobilitySubscriptionData == nil {
-			ue.AccessAndMobilitySubscriptionData = new(models.AccessAndMobilitySubscriptionData)
+			ue.AccessAndMobilitySubscriptionData = models.NewAccessAndMobilitySubscriptionData()
 		}
 		ue.AccessAndMobilitySubscriptionData.ForbiddenAreas = ueContext.ForbiddenAreaList
 	}
 
 	if ueContext.ServiceAreaRestriction != nil {
 		if ue.AccessAndMobilitySubscriptionData == nil {
-			ue.AccessAndMobilitySubscriptionData = new(models.AccessAndMobilitySubscriptionData)
+			ue.AccessAndMobilitySubscriptionData = models.NewAccessAndMobilitySubscriptionData()
 		}
 		ue.AccessAndMobilitySubscriptionData.ServiceAreaRestriction = ueContext.ServiceAreaRestriction
 	}
@@ -916,43 +1283,47 @@ func (ue *AmfUe) CopyDataFromUeContextModel(ueContext models.UeContext) {
 	if ueContext.SeafData != nil {
 		seafData := ueContext.SeafData
 
-		ue.NgKsi = *seafData.NgKsi
-		if seafData.KeyAmf != nil {
-			if seafData.KeyAmf.KeyType == models.KeyAmfType_KAMF {
+		ue.NgKsi = seafData.NgKsi
+		if seafData.GetKeyAmf().KeyType.IsValid() {
+			if seafData.KeyAmf.KeyType == models.KEYAMFTYPE_KAMF {
 				ue.Kamf = seafData.KeyAmf.KeyVal
 			}
 		}
-		if nh, err := hex.DecodeString(seafData.Nh); err != nil {
+		if nh, err := hex.DecodeString(seafData.GetNh()); err != nil {
 			logger.ContextLog.Error(err)
 			return
 		} else {
 			ue.NH = nh
 		}
-		ue.NCC = uint8(seafData.Ncc)
+		ue.NCC = uint8(seafData.GetNcc())
 	}
 
-	if ueContext.PcfId != "" {
-		ue.PcfId = ueContext.PcfId
+	if ueContext.GetPcfId() != "" {
+		ue.PcfId = ueContext.GetPcfId()
 	}
 
-	if ueContext.PcfAmPolicyUri != "" {
-		ue.AmPolicyUri = ueContext.PcfAmPolicyUri
+	if ueContext.GetPcfAmPolicyUri() != "" {
+		ue.AmPolicyUri = ueContext.GetPcfAmPolicyUri()
 	}
 
 	if len(ueContext.AmPolicyReqTriggerList) > 0 {
 		if ue.AmPolicyAssociation == nil {
-			ue.AmPolicyAssociation = new(models.PolicyAssociation)
+			ue.AmPolicyAssociation = models.NewPolicyAssociationWithDefaults()
 		}
 		for _, trigger := range ueContext.AmPolicyReqTriggerList {
 			switch trigger {
-			case models.AmPolicyReqTrigger_LOCATION_CHANGE:
-				ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.RequestTrigger_LOC_CH)
-			case models.AmPolicyReqTrigger_PRA_CHANGE:
-				ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.RequestTrigger_PRA_CH)
-			case models.AmPolicyReqTrigger_SARI_CHANGE:
-				ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.RequestTrigger_SERV_AREA_CH)
-			case models.AmPolicyReqTrigger_RFSP_INDEX_CHANGE:
-				ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.RequestTrigger_RFSP_CH)
+			case models.POLICYREQTRIGGER_LOCATION_CHANGE:
+				ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.REQUESTTRIGGER_LOC_CH)
+			case models.POLICYREQTRIGGER_PRA_CHANGE:
+				ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.REQUESTTRIGGER_PRA_CH)
+			// TODO: GA: Review the below two policies that were removed in Rel-18
+			// case models.POLICYREQTRIGGER_SARI_CHANGE:
+			// 	ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.REQUESTTRIGGER_SERV_AREA_CH)
+			// case models.POLICYREQTRIGGER_RFSP_INDEX_CHANGE:
+			// 	ue.AmPolicyAssociation.Triggers = append(ue.AmPolicyAssociation.Triggers, models.REQUESTTRIGGER_RFSP_CH)
+			default:
+				logger.ContextLog.Errorf("Policy trigger is %v", trigger)
+				panic("Policy trigger error")
 			}
 		}
 	}
@@ -963,12 +1334,12 @@ func (ue *AmfUe) CopyDataFromUeContextModel(ueContext models.UeContext) {
 				Mu:              new(sync.RWMutex),
 				PduSessionIDVal: pduSessionContext.PduSessionId,
 				SmContextRefVal: pduSessionContext.SmContextRef,
-				SnssaiVal:       *pduSessionContext.SNssai,
+				SnssaiVal:       pduSessionContext.SNssai,
 				DnnVal:          pduSessionContext.Dnn,
 				AccessTypeVal:   pduSessionContext.AccessType,
-				HSmfIDVal:       pduSessionContext.HsmfId,
-				VSmfIDVal:       pduSessionContext.VsmfId,
-				NsInstanceVal:   pduSessionContext.NsInstance,
+				HSmfIDVal:       pduSessionContext.GetHsmfId(),
+				VSmfIDVal:       pduSessionContext.GetVsmfId(),
+				NsInstanceVal:   pduSessionContext.GetNsInstance(),
 			}
 			ue.StoreSmContext(pduSessionContext.PduSessionId, &smContext)
 		}
@@ -976,46 +1347,46 @@ func (ue *AmfUe) CopyDataFromUeContextModel(ueContext models.UeContext) {
 
 	if len(ueContext.MmContextList) > 0 {
 		for _, mmContext := range ueContext.MmContextList {
-			if mmContext.AccessType == models.AccessType__3_GPP_ACCESS {
+			if mmContext.AccessType == models.ACCESSTYPE__3_GPP_ACCESS {
 				if nasSecurityMode := mmContext.NasSecurityMode; nasSecurityMode != nil {
 					switch nasSecurityMode.IntegrityAlgorithm {
-					case models.IntegrityAlgorithm_NIA0:
+					case models.INTEGRITYALGORITHM_NIA0:
 						ue.IntegrityAlg = security.AlgIntegrity128NIA0
-					case models.IntegrityAlgorithm_NIA1:
+					case models.INTEGRITYALGORITHM_NIA1:
 						ue.IntegrityAlg = security.AlgIntegrity128NIA1
-					case models.IntegrityAlgorithm_NIA2:
+					case models.INTEGRITYALGORITHM_NIA2:
 						ue.IntegrityAlg = security.AlgIntegrity128NIA2
-					case models.IntegrityAlgorithm_NIA3:
+					case models.INTEGRITYALGORITHM_NIA3:
 						ue.IntegrityAlg = security.AlgIntegrity128NIA3
 					}
 
 					switch nasSecurityMode.CipheringAlgorithm {
-					case models.CipheringAlgorithm_NEA0:
+					case models.CIPHERINGALGORITHM_NEA0:
 						ue.CipheringAlg = security.AlgCiphering128NEA0
-					case models.CipheringAlgorithm_NEA1:
+					case models.CIPHERINGALGORITHM_NEA1:
 						ue.CipheringAlg = security.AlgCiphering128NEA1
-					case models.CipheringAlgorithm_NEA2:
+					case models.CIPHERINGALGORITHM_NEA2:
 						ue.CipheringAlg = security.AlgCiphering128NEA2
-					case models.CipheringAlgorithm_NEA3:
+					case models.CIPHERINGALGORITHM_NEA3:
 						ue.CipheringAlg = security.AlgCiphering128NEA3
 					}
 
-					if mmContext.NasDownlinkCount != 0 {
-						overflow := uint16((uint32(mmContext.NasDownlinkCount) & 0x00ffff00) >> 8)
-						sqn := uint8(uint32(mmContext.NasDownlinkCount & 0x000000ff))
+					if mmContext.GetNasDownlinkCount() != 0 {
+						overflow := uint16((uint32(mmContext.GetNasDownlinkCount()) & 0x00ffff00) >> 8)
+						sqn := uint8(uint32(mmContext.GetNasDownlinkCount() & 0x000000ff))
 						ue.DLCount.Set(overflow, sqn)
 					}
 
-					if mmContext.NasUplinkCount != 0 {
-						overflow := uint16((uint32(mmContext.NasUplinkCount) & 0x00ffff00) >> 8)
-						sqn := uint8(uint32(mmContext.NasUplinkCount & 0x000000ff))
+					if mmContext.GetNasUplinkCount() != 0 {
+						overflow := uint16((uint32(mmContext.GetNasUplinkCount()) & 0x00ffff00) >> 8)
+						sqn := uint8(uint32(mmContext.GetNasUplinkCount() & 0x000000ff))
 						ue.ULCount.Set(overflow, sqn)
 					}
 
 					// TS 29.518 Table 6.1.6.3.2.1
-					if mmContext.UeSecurityCapability != "" {
+					if mmContext.GetUeSecurityCapability() != "" {
 						// ue.SecurityCapabilities
-						buf, err := base64.StdEncoding.DecodeString(mmContext.UeSecurityCapability)
+						buf, err := base64.StdEncoding.DecodeString(mmContext.GetUeSecurityCapability())
 						if err != nil {
 							logger.ContextLog.Error(err)
 							return
@@ -1029,15 +1400,15 @@ func (ue *AmfUe) CopyDataFromUeContextModel(ueContext models.UeContext) {
 			if mmContext.AllowedNssai != nil {
 				for _, snssai := range mmContext.AllowedNssai {
 					allowedSnssai := models.AllowedSnssai{
-						AllowedSnssai: &snssai,
+						AllowedSnssai: snssai,
 					}
-					ue.AllowedNssai[mmContext.AccessType] = append(ue.AllowedNssai[mmContext.AccessType], allowedSnssai)
+					ue.AppendAllowedNssai(mmContext.AccessType, allowedSnssai)
 				}
 			}
 		}
 	}
-	if ueContext.TraceData != nil {
-		ue.TraceData = ueContext.TraceData
+	if ueContext.TraceData.IsSet() {
+		ue.TraceData = ueContext.TraceData.Get()
 	}
 }
 
@@ -1055,15 +1426,15 @@ func (ue *AmfUe) SmContextFindByPDUSessionID(pduSessionID int32) (*SmContext, bo
 	}
 }
 
-func (ue *AmfUe) SetEventChannel(handler func(*AmfUe, NgapMsg)) {
+func (ue *AmfUe) SetEventChannel(ctx ctxt.Context, handler func(*AmfUe, NgapMsg)) {
 	ue.Mutex.Lock()
 	defer ue.Mutex.Unlock()
 	if ue.EventChannel == nil {
-		ue.TxLog.Errorf("Creating new AmfUe EventChannel")
+		ue.TxLog.Debugln("creating new AmfUe EventChannel")
 		ue.EventChannel = ue.NewEventChannel()
 		ue.EventChannel.AmfUe = ue
 		ue.EventChannel.UpdateNgapHandler(handler)
-		go ue.EventChannel.Start()
+		go ue.EventChannel.Start(ctx)
 	}
 }
 
@@ -1103,22 +1474,22 @@ func (ueContext *AmfUe) PublishUeCtxtInfo() {
 		return
 	}
 
-	op := getPublishUeCtxtInfoOp(ueContext.State[models.AccessType__3_GPP_ACCESS].Current())
+	op := getPublishUeCtxtInfoOp(ueContext.State[models.ACCESSTYPE__3_GPP_ACCESS].Current())
 	kafkaSmCtxt := mi.CoreSubscriber{}
 
 	// Populate kafka sm ctxt struct
-	kafkaSmCtxt.Imsi = ueContext.Supi
+	kafkaSmCtxt.Imsi = ueContext.GetSupi()
 	kafkaSmCtxt.AmfId = ueContext.ServingAMF.NfId
-	kafkaSmCtxt.Guti = ueContext.Guti
-	kafkaSmCtxt.Tmsi = ueContext.Tmsi
+	kafkaSmCtxt.Guti = ueContext.GetGuti()
+	kafkaSmCtxt.Tmsi = ueContext.GetTmsi()
 	kafkaSmCtxt.AmfIp = ueContext.AmfInstanceIp
-	if ueContext.RanUe != nil && ueContext.RanUe[models.AccessType__3_GPP_ACCESS] != nil {
-		kafkaSmCtxt.AmfNgapId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].AmfUeNgapId
-		kafkaSmCtxt.RanNgapId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].RanUeNgapId
-		kafkaSmCtxt.GnbId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].Ran.GnbId
-		kafkaSmCtxt.TacId = ueContext.RanUe[models.AccessType__3_GPP_ACCESS].Tai.Tac
+	if ranUe := ueContext.GetRanUe(models.ACCESSTYPE__3_GPP_ACCESS); ranUe != nil {
+		kafkaSmCtxt.AmfNgapId = ranUe.AmfUeNgapId
+		kafkaSmCtxt.RanNgapId = ranUe.RanUeNgapId
+		kafkaSmCtxt.GnbId = ranUe.Ran.GnbId
+		kafkaSmCtxt.TacId = ranUe.Tai.Tac
 	}
-	kafkaSmCtxt.AmfSubState = string(ueContext.State[models.AccessType__3_GPP_ACCESS].Current())
+	kafkaSmCtxt.AmfSubState = string(ueContext.State[models.ACCESSTYPE__3_GPP_ACCESS].Current())
 	ueState := ueContext.GetCmInfo()
 	kafkaSmCtxt.UeState = string(ueState[0].CmState)
 

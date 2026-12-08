@@ -8,11 +8,13 @@
 package util
 
 import (
+	"net"
 	"os"
+	"regexp"
 	"time"
 
-	"github.com/5GC-DEV/nas-cdac/security"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2/security"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/drsm"
 	"github.com/google/uuid"
 	"github.com/omec-project/amf/context"
@@ -20,17 +22,70 @@ import (
 	"github.com/omec-project/amf/logger"
 )
 
+var registerIPv4HostnamePattern = regexp.MustCompile(`^(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)$`)
+
+const defaultDrsmMongoURL = "mongodb://mongodb-arbiter-headless"
+
+const defaultNgapLocalIP = "127.0.0.1"
+
+func resolveStableAmfNfId(configuration *factory.Configuration) string {
+	if nfID := os.Getenv("NF_ID"); nfID != "" {
+		if _, err := uuid.Parse(nfID); err == nil {
+			return nfID
+		}
+		return uuid.NewSHA1(uuid.NameSpaceOID, []byte(nfID)).String()
+	}
+	if configuration != nil {
+		if configuration.AmfName != "" {
+			return uuid.NewSHA1(uuid.NameSpaceOID, []byte(configuration.AmfName)).String()
+		}
+		if configuration.Sbi != nil && configuration.Sbi.RegisterIPv4 != "" {
+			if registerIPv4 := resolveRegisterIPv4(configuration.Sbi.RegisterIPv4); registerIPv4 != "" {
+				return uuid.NewSHA1(uuid.NameSpaceOID, []byte(registerIPv4)).String()
+			}
+		}
+	}
+	return uuid.New().String()
+}
+
+func resolveRegisterIPv4(registerIPv4 string) string {
+	if registerIPv4 == "" {
+		return ""
+	}
+	if envRegisterIPv4 := os.Getenv(registerIPv4); envRegisterIPv4 != "" {
+		if isValidRegisterIPv4Value(envRegisterIPv4) {
+			return envRegisterIPv4
+		}
+		logger.UtilLog.Warnf("RegisterIPv4 env var %q does not contain a valid address: %q", registerIPv4, envRegisterIPv4)
+	}
+	if isValidRegisterIPv4Value(registerIPv4) {
+		return registerIPv4
+	}
+	logger.UtilLog.Warnf("RegisterIPv4 value %q is not a valid address; using default", registerIPv4)
+	return ""
+}
+
+func isValidRegisterIPv4Value(registerIPv4 string) bool {
+	if ip := net.ParseIP(registerIPv4); ip != nil {
+		return ip.To4() != nil
+	}
+	return registerIPv4HostnamePattern.MatchString(registerIPv4)
+}
+
+func resolveDrsmMongoURL(configuration *factory.Configuration) string {
+	if configuration != nil && configuration.Mongodb != nil && configuration.Mongodb.Url != "" {
+		return configuration.Mongodb.Url
+	}
+	return defaultDrsmMongoURL
+}
+
 func InitDrsm() (drsm.DrsmInterface, error) {
 	podname := os.Getenv("HOSTNAME")
 	podip := os.Getenv("POD_IP")
 	logger.UtilLog.Infof("NfId Instance: %v", context.AMF_Self().NfId)
 	podId := drsm.PodId{PodName: podname, PodInstance: context.AMF_Self().NfId, PodIp: podip}
 	logger.UtilLog.Debugf("PodId: %v", podId)
-	dbUrl := "mongodb://mongodb-arbiter-headless"
-	if factory.AmfConfig.Configuration.Mongodb != nil &&
-		factory.AmfConfig.Configuration.Mongodb.Url != "" {
-		dbUrl = factory.AmfConfig.Configuration.Mongodb.Url
-	}
+	dbUrl := resolveDrsmMongoURL(factory.AmfConfig.Configuration)
 	opt := &drsm.Options{ResIdSize: 24, Mode: drsm.ResourceClient}
 	db := drsm.DbInfo{Url: dbUrl, Name: factory.AmfConfig.Configuration.AmfDBName}
 
@@ -38,100 +93,94 @@ func InitDrsm() (drsm.DrsmInterface, error) {
 	return drsm.InitDRSM("amfid", podId, db, opt)
 }
 
-func InitAmfContext(context *context.AMFContext) {
+func InitAmfContext(amfContext *context.AMFContext) {
 	config := factory.AmfConfig
 	logger.UtilLog.Infof("amfconfig Info: Version[%s] Description[%s]", config.Info.Version, config.Info.Description)
 	configuration := config.Configuration
-	if context.NfId == "" {
-		context.NfId = uuid.New().String()
+	if amfContext.NfId == "" {
+		amfContext.NfId = resolveStableAmfNfId(configuration)
 	}
 
 	if configuration.AmfName != "" {
-		context.Name = configuration.AmfName
+		amfContext.Name = configuration.AmfName
 	}
+	amfContext.NgapIpList = []string{defaultNgapLocalIP} // default localhost
 	if configuration.NgapIpList != nil {
-		context.NgapIpList = configuration.NgapIpList
-	} else {
-		context.NgapIpList = []string{"127.0.0.1"} // default localhost
+		amfContext.NgapIpList = configuration.NgapIpList
 	}
-	context.NgapPort = configuration.NgapPort
-	context.SctpGrpcPort = configuration.SctpGrpcPort
+	amfContext.NgapPort = configuration.NgapPort
+	amfContext.SctpGrpcPort = configuration.SctpGrpcPort
 	sbi := configuration.Sbi
 	if sbi.Scheme != "" {
-		context.UriScheme = models.UriScheme(sbi.Scheme)
+		amfContext.UriScheme = models.UriScheme(sbi.Scheme)
 	} else {
 		logger.UtilLog.Warnln("SBI scheme has not been set. Using http as default")
-		context.UriScheme = "http"
+		amfContext.UriScheme = "http"
 	}
-	context.RegisterIPv4 = factory.AMF_DEFAULT_IPV4 // default localhost
-	context.SBIPort = factory.AMF_DEFAULT_PORT_INT  // default port
+	amfContext.RegisterIPv4 = factory.AMF_DEFAULT_IPV4 // default localhost
+	amfContext.SBIPort = factory.AMF_DEFAULT_PORT_INT  // default port
 	if sbi != nil {
 		if sbi.RegisterIPv4 != "" {
-			context.RegisterIPv4 = os.Getenv("POD_IP")
+			if registerIPv4 := resolveRegisterIPv4(sbi.RegisterIPv4); registerIPv4 != "" {
+				amfContext.RegisterIPv4 = registerIPv4
+			}
 		}
 		if sbi.Port != 0 {
-			context.SBIPort = sbi.Port
+			amfContext.SBIPort = sbi.Port
 		}
 		if tls := sbi.TLS; tls != nil {
 			if tls.Key != "" {
-				context.Key = tls.Key
+				amfContext.Key = tls.Key
 			}
 			if tls.PEM != "" {
-				context.PEM = tls.PEM
+				amfContext.PEM = tls.PEM
 			}
 		}
-		context.BindingIPv4 = os.Getenv(sbi.BindingIPv4)
-		if context.BindingIPv4 != "" {
+		amfContext.BindingIPv4 = os.Getenv(sbi.BindingIPv4)
+		if amfContext.BindingIPv4 != "" {
 			logger.UtilLog.Infoln("parsing ServerIPv4 address from ENV Variable")
 		} else {
-			context.BindingIPv4 = sbi.BindingIPv4
-			if context.BindingIPv4 == "" {
+			amfContext.BindingIPv4 = sbi.BindingIPv4
+			if amfContext.BindingIPv4 == "" {
 				logger.UtilLog.Warnln("error parsing ServerIPv4 address from string. Using the 0.0.0.0 as default")
-				context.BindingIPv4 = "0.0.0.0"
+				amfContext.BindingIPv4 = "0.0.0.0"
 			}
 		}
 	}
 	serviceNameList := configuration.ServiceNameList
-	context.InitNFService(serviceNameList, config.Info.Version)
-	context.ServedGuamiList = configuration.ServedGumaiList
-	context.SupportTaiLists = configuration.SupportTAIList
-	// Tac value not converting into 3bytes hex string.
-	// keeping tac integer value in string format received from configuration
-	/*for i := range context.SupportTaiLists {
-		if str := TACConfigToModels(context.SupportTaiLists[i].Tac); str != "" {
-			context.SupportTaiLists[i].Tac = str
-		}
-	}*/
-	context.PlmnSupportList = configuration.PlmnSupportList
-	context.SupportDnnLists = configuration.SupportDnnList
+	amfContext.InitNFService(serviceNameList, config.Info.Version)
+	amfContext.ServedGuamiList = []models.Guami{}
+	amfContext.SupportTaiLists = []models.Tai{}
+	amfContext.PlmnSupportList = []models.PlmnSnssai{}
+	amfContext.SupportDnnLists = configuration.SupportDnnList
 	if configuration.NrfUri != "" {
-		context.NrfUri = configuration.NrfUri
+		amfContext.NrfUri = configuration.NrfUri
 	} else {
 		logger.UtilLog.Warnln("NRF Uri is empty! Using localhost as NRF IPv4 address")
-		context.NrfUri = factory.AMF_DEFAULT_NRFURI
+		amfContext.NrfUri = factory.AMF_DEFAULT_NRFURI
 	}
 	security := configuration.Security
 	if security != nil {
-		context.SecurityAlgorithm.IntegrityOrder = getIntAlgOrder(security.IntegrityOrder)
-		context.SecurityAlgorithm.CipheringOrder = getEncAlgOrder(security.CipheringOrder)
+		amfContext.SecurityAlgorithm.IntegrityOrder = getIntAlgOrder(security.IntegrityOrder)
+		amfContext.SecurityAlgorithm.CipheringOrder = getEncAlgOrder(security.CipheringOrder)
 	}
-	context.NetworkName = configuration.NetworkName
-	context.T3502Value = configuration.T3502Value
-	context.T3512Value = configuration.T3512Value
-	context.Non3gppDeregistrationTimerValue = configuration.Non3gppDeregistrationTimerValue
-	context.T3513Cfg = configuration.T3513
-	context.T3522Cfg = configuration.T3522
-	context.T3550Cfg = configuration.T3550
-	context.T3560Cfg = configuration.T3560
-	context.T3565Cfg = configuration.T3565
-	context.EnableSctpLb = configuration.EnableSctpLb
-	context.EnableDbStore = configuration.EnableDbStore
-	context.EnableNrfCaching = configuration.EnableNrfCaching
+	amfContext.NetworkName = configuration.NetworkName
+	amfContext.T3502Value = configuration.T3502Value
+	amfContext.T3512Value = configuration.T3512Value
+	amfContext.Non3gppDeregistrationTimerValue = configuration.Non3gppDeregistrationTimerValue
+	amfContext.T3513Cfg = configuration.T3513
+	amfContext.T3522Cfg = configuration.T3522
+	amfContext.T3550Cfg = configuration.T3550
+	amfContext.T3560Cfg = configuration.T3560
+	amfContext.T3565Cfg = configuration.T3565
+	amfContext.EnableSctpLb = configuration.EnableSctpLb
+	amfContext.EnableDbStore = configuration.EnableDbStore
+	amfContext.EnableNrfCaching = configuration.EnableNrfCaching
 	if configuration.EnableNrfCaching {
 		if configuration.NrfCacheEvictionInterval == 0 {
-			context.NrfCacheEvictionInterval = time.Duration(900) // 15 mins
+			amfContext.NrfCacheEvictionInterval = time.Duration(900) // 15 mins
 		} else {
-			context.NrfCacheEvictionInterval = time.Duration(configuration.NrfCacheEvictionInterval)
+			amfContext.NrfCacheEvictionInterval = time.Duration(configuration.NrfCacheEvictionInterval)
 		}
 	}
 }
