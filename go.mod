@@ -24,11 +24,12 @@ require (
 )
 
 require (
-	github.com/5GC-DEV/nas-cdac v0.4.1 // indirect
-	github.com/5GC-DEV/ngap-cdac v0.0.0-20251211084619-a3518c35bc31 // indirect
-	github.com/5GC-DEV/openapi-cdac v1.0.1-0.20260619115852-5a3dc2407427 // indirect
-	github.com/5GC-DEV/util-cdac v0.0.0-20260618131328-27c0fce82aa6 // indirect
+	github.com/5GC-DEV/nas-cdac v0.4.3
+	github.com/5GC-DEV/openapi-cdac v0.4.3
+	github.com/5GC-DEV/util-cdac v0.5.1
 )
+
+require github.com/5GC-DEV/ngap-cdac v0.4.2
 
 require (
 	github.com/aead/cmac v0.0.0-20160719120800-7af84192f0b1 // indirect
