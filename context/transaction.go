@@ -165,6 +165,7 @@ func (tx *EventChannel) SubmitMessage(msg interface{}) {
 
 func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
 	if msg.Sqn < 0 {
+		tx.AmfUe.TxLog.Infof("SEQ-BYPASS sqn=%d (no sqn, sent directly)", msg.Sqn)
 		tx.Message <- msg
 		return
 	}
@@ -172,24 +173,33 @@ func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
 	tx.seqMu.Lock()
 	var out []NgapMsg
 	expected := (tx.prevSqn + 1) % sqnModulus
-	dist := (msg.Sqn - expected + sqnModulus) % sqnModulus
+	sqndist := (msg.Sqn - expected + sqnModulus) % sqnModulus
+	decision := ""
+	prevBefore := tx.prevSqn
+	heldBefore := len(tx.held)
 
 	switch {
-	case tx.prevSqn == -1 || dist == 0:
+	case sqndist == 0:
+		decision = "immediate"
 		tx.prevSqn = msg.Sqn
 		out = append(out, msg)
 		out = append(out, tx.drainLocked()...)
-	case dist > sqnModulus/2:
-		// stale/late message (already passed over by timeout): deliver, don't move prevSqn back
+	case tx.prevSqn != -1 && sqndist > sqnModulus/2:
+		decision = "late"
+		// stale/late message: deliver, don't move prevSqn back
 		out = append(out, msg)
 	default:
+		decision = "held"
 		tx.held[msg.Sqn] = msg
 		if tx.heldTimer == nil {
 			tx.heldTimer = time.AfterFunc(sqnGracePeriod, tx.onTimeout)
 		}
 	}
 	// tx.seqMu.Unlock()
+	tx.AmfUe.TxLog.Infof("SEQ-SUBMIT sqn=%d prevSqnBefore=%d prevSqnAfter=%d expected=%d dist=%d decision=%s heldBefore=%d heldAfter=%d",
+		msg.Sqn, prevBefore, tx.prevSqn, expected, sqndist, decision, heldBefore, len(tx.held))
 	for _, m := range out {
+		tx.AmfUe.TxLog.Infof("SEQ-DISPATCH sqn=%d to channel (chanLen=%d)", m.Sqn, len(tx.Message))
 		tx.Message <- m
 	}
 	tx.seqMu.Unlock()
@@ -205,6 +215,7 @@ func (tx *EventChannel) drainLocked() []NgapMsg {
 		}
 		delete(tx.held, next)
 		tx.prevSqn = next
+		tx.AmfUe.TxLog.Infof("SEQ-DRAIN released held sqn=%d, prevSqn now %d", next, tx.prevSqn)
 		out = append(out, m)
 	}
 	if len(tx.held) == 0 && tx.heldTimer != nil {
@@ -218,6 +229,7 @@ func (tx *EventChannel) onTimeout() {
 	tx.seqMu.Lock()
 	tx.heldTimer = nil
 	if len(tx.held) == 0 {
+		tx.AmfUe.TxLog.Infof("SEQ-TIMEOUT fired but held is empty, nothing to do")
 		tx.seqMu.Unlock()
 		return
 	}
@@ -236,10 +248,12 @@ func (tx *EventChannel) onTimeout() {
 	if len(tx.held) > 0 {                            // another gap remains
 		tx.heldTimer = time.AfterFunc(sqnGracePeriod, tx.onTimeout)
 	}
-	tx.seqMu.Unlock()
+	// tx.seqMu.Unlock()
 	for _, m := range out {
+		tx.AmfUe.TxLog.Infof("SEQ-DISPATCH sqn=%d to channel (from timeout)", m.Sqn)
 		tx.Message <- m
 	}
+	tx.seqMu.Unlock()
 }
 
 // func (tx *EventChannel) releaseHeldAfterTimeout(expectedSqn int) {
