@@ -142,6 +142,8 @@ func Dispatch(conn net.Conn, msg []byte) {
 		return
 	}
 	sqn := -1
+	newSecCtx := false
+
 	switch pdu.Present {
 	case ngapType.NGAPPDUPresentInitiatingMessage:
 		if pdu.InitiatingMessage == nil {
@@ -191,11 +193,20 @@ func Dispatch(conn net.Conn, msg []byte) {
 				ran.Log.Errorln("nASPDU is nil after decoding UplinkNASTransport IEs")
 				return
 			}
+			// if isSecurityProtected(nASPDU.Value) {
+			// 	if len(nASPDU.Value) < 7 {
+			// 		ran.Log.Warnln("security-protected NAS PDU too short to contain sqn")
+			// 	} else {
+			// 		sqn = int(nASPDU.Value[6])
+			// 	}
+			// }
 			if isSecurityProtected(nASPDU.Value) {
 				if len(nASPDU.Value) < 7 {
 					ran.Log.Warnln("security-protected NAS PDU too short to contain sqn")
 				} else {
 					sqn = int(nASPDU.Value[6])
+					sht := nASPDU.Value[1] & 0x0f
+					newSecCtx = sht == 3 || sht == 4
 				}
 			}
 			ran.Log.Info("sqn: ", sqn)
@@ -255,6 +266,7 @@ func Dispatch(conn net.Conn, msg []byte) {
 				NgapMsg:   pdu,
 				SctplbMsg: nil,
 				Sqn:       sqn,
+				NewSecCtx: newSecCtx,
 			}
 			if ranUe.Ran != nil {
 				if ranUe.Ran.GnbId == ran.GnbId {

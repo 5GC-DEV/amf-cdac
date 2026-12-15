@@ -385,6 +385,7 @@ type NgapMsg struct {
 	NgapMsg   *ngapType.NGAPPDU
 	Ran       *AmfRan
 	Sqn       int
+	NewSecCtx bool
 }
 
 type SbiResponseMsg struct {
