@@ -27,9 +27,10 @@ type EventChannel struct {
 	SbiHandler    func(s1, s2 string, msg interface{}) (interface{}, string, interface{}, interface{})
 	ConfigHandler func(s1, s2, s3 string, msg interface{})
 	seqMu         sync.Mutex
-	prevSqn       int      // last sqn actually processed; -1 = none yet
-	held          *NgapMsg // at most one out-of-order message buffered
-	heldTimer     *time.Timer
+	prevSqn       int // last sqn actually processed; -1 = none yet
+	// held          *NgapMsg // at most one out-of-order message buffered
+	held      map[int]NgapMsg // changed: buffered out-of-order messages keyed by sqn
+	heldTimer *time.Timer
 }
 
 func (tx *EventChannel) UpdateNgapHandler(handler func(*AmfUe, NgapMsg)) {
@@ -91,92 +92,171 @@ func (tx *EventChannel) SubmitMessage(msg interface{}) {
 	tx.Message <- msg
 }
 
+// func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
+// 	recvTime := time.Now()
+// 	if msg.Sqn < 0 {
+// 		t0 := time.Now()
+// 		tx.Message <- msg
+// 		tx.AmfUe.TxLog.Infof("DISPATCH-DONE (sqn<0) blockedFor=%v", time.Since(t0))
+// 		return
+// 	}
+
+// 	var toSendNow []NgapMsg
+// 	var decision string
+
+// 	tx.seqMu.Lock()
+// 	expected := (tx.prevSqn + 1) % sqnModulus
+// 	prevSqnBefore := tx.prevSqn
+
+// 	switch {
+// 	case tx.prevSqn == -1 || msg.Sqn == expected:
+// 		// In order (or very first message for this UE). Accept it and
+// 		// advance prevSqn immediately.
+// 		decision = "immediate"
+// 		tx.prevSqn = msg.Sqn
+// 		toSendNow = append(toSendNow, msg)
+
+// 		// If we were already holding a message waiting on exactly this
+// 		// gap, it's now unblocked — release it too, in order.
+// 		if tx.held != nil {
+// 			nextExpected := (tx.prevSqn + 1) % sqnModulus
+// 			if tx.held.Sqn == nextExpected {
+// 				if tx.heldTimer != nil {
+// 					tx.heldTimer.Stop()
+// 					tx.heldTimer = nil
+// 				}
+// 				toSendNow = append(toSendNow, *tx.held)
+// 				tx.prevSqn = tx.held.Sqn
+// 				tx.held = nil
+// 			}
+// 		}
+
+// 	case tx.held != nil:
+// 		// Out of order, and we're already holding a different
+// 		// out-of-order message. This shouldn't normally happen with
+// 		// only a single held slot; log it and let this one through
+// 		// rather than silently dropping it.
+// 		decision = "passthrough-collision"
+// 		tx.AmfUe.TxLog.Warnf(
+// 			"held buffer already occupied (held sqn=%d), passing sqn=%d through unordered",
+// 			tx.held.Sqn, msg.Sqn)
+// 		tx.prevSqn = msg.Sqn
+// 		toSendNow = append(toSendNow, msg)
+
+// 	default:
+// 		// Out of order condition : buffer it and start the grace-period timer.
+// 		decision = "held"
+// 		heldCopy := msg
+// 		tx.held = &heldCopy
+// 		tx.heldTimer = time.AfterFunc(sqnGracePeriod, func() {
+// 			tx.releaseHeldAfterTimeout(heldCopy.Sqn)
+// 		})
+// 	}
+// 	tx.AmfUe.TxLog.Debugf("SUBMIT sqn=%d prevSqnBefore=%d expected=%d decision=%s time=%s", msg.Sqn, prevSqnBefore, expected, decision, recvTime.Format(time.RFC3339Nano))
+
+// 	sendStart := time.Now()
+// 	for _, m := range toSendNow {
+// 		tx.AmfUe.TxLog.Debugf("DISPATCH-TO-CHANNEL sqn=%d time=%s", m.Sqn, sendStart.Format(time.RFC3339Nano))
+// 		tx.Message <- m
+// 		tx.AmfUe.TxLog.Debugf("DISPATCH-DONE sqn=%d blockedFor=%v", m.Sqn, time.Since(sendStart))
+// 	}
+// 	tx.seqMu.Unlock()
+// }
+
 func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
-	recvTime := time.Now()
 	if msg.Sqn < 0 {
-		t0 := time.Now()
 		tx.Message <- msg
-		tx.AmfUe.TxLog.Infof("DISPATCH-DONE (sqn<0) blockedFor=%v", time.Since(t0))
 		return
 	}
 
-	var toSendNow []NgapMsg
-	var decision string
-
 	tx.seqMu.Lock()
+	var out []NgapMsg
 	expected := (tx.prevSqn + 1) % sqnModulus
-	prevSqnBefore := tx.prevSqn
+	dist := (msg.Sqn - expected + sqnModulus) % sqnModulus
 
 	switch {
-	case tx.prevSqn == -1 || msg.Sqn == expected:
-		// In order (or very first message for this UE). Accept it and
-		// advance prevSqn immediately.
-		decision = "immediate"
+	case tx.prevSqn == -1 || dist == 0:
 		tx.prevSqn = msg.Sqn
-		toSendNow = append(toSendNow, msg)
-
-		// If we were already holding a message waiting on exactly this
-		// gap, it's now unblocked — release it too, in order.
-		if tx.held != nil {
-			nextExpected := (tx.prevSqn + 1) % sqnModulus
-			if tx.held.Sqn == nextExpected {
-				if tx.heldTimer != nil {
-					tx.heldTimer.Stop()
-					tx.heldTimer = nil
-				}
-				toSendNow = append(toSendNow, *tx.held)
-				tx.prevSqn = tx.held.Sqn
-				tx.held = nil
-			}
-		}
-
-	case tx.held != nil:
-		// Out of order, and we're already holding a different
-		// out-of-order message. This shouldn't normally happen with
-		// only a single held slot; log it and let this one through
-		// rather than silently dropping it.
-		decision = "passthrough-collision"
-		tx.AmfUe.TxLog.Warnf(
-			"held buffer already occupied (held sqn=%d), passing sqn=%d through unordered",
-			tx.held.Sqn, msg.Sqn)
-		tx.prevSqn = msg.Sqn
-		toSendNow = append(toSendNow, msg)
-
+		out = append(out, msg)
+		out = append(out, tx.drainLocked()...)
+	case dist > sqnModulus/2:
+		// stale/late message (already passed over by timeout): deliver, don't move prevSqn back
+		out = append(out, msg)
 	default:
-		// Out of order condition : buffer it and start the grace-period timer.
-		decision = "held"
-		heldCopy := msg
-		tx.held = &heldCopy
-		tx.heldTimer = time.AfterFunc(sqnGracePeriod, func() {
-			tx.releaseHeldAfterTimeout(heldCopy.Sqn)
-		})
+		tx.held[msg.Sqn] = msg
+		if tx.heldTimer == nil {
+			tx.heldTimer = time.AfterFunc(sqnGracePeriod, tx.onTimeout)
+		}
 	}
-	tx.AmfUe.TxLog.Debugf("SUBMIT sqn=%d prevSqnBefore=%d expected=%d decision=%s time=%s", msg.Sqn, prevSqnBefore, expected, decision, recvTime.Format(time.RFC3339Nano))
-
-	sendStart := time.Now()
-	for _, m := range toSendNow {
-		tx.AmfUe.TxLog.Debugf("DISPATCH-TO-CHANNEL sqn=%d time=%s", m.Sqn, sendStart.Format(time.RFC3339Nano))
+	// tx.seqMu.Unlock()
+	for _, m := range out {
 		tx.Message <- m
-		tx.AmfUe.TxLog.Debugf("DISPATCH-DONE sqn=%d blockedFor=%v", m.Sqn, time.Since(sendStart))
 	}
 	tx.seqMu.Unlock()
 }
 
-func (tx *EventChannel) releaseHeldAfterTimeout(expectedSqn int) {
-	fireTime := time.Now()
-	tx.seqMu.Lock()
-	var toSend *NgapMsg
-	if tx.held != nil && tx.held.Sqn == expectedSqn {
-		tx.AmfUe.TxLog.Infof("grace period expired waiting for predecessor of sqn=%d, processing out of order", expectedSqn)
-		tx.AmfUe.TxLog.Infof("TIMEOUT-RELEASE sqn=%d prevSqnBefore=%d time=%s", expectedSqn, tx.prevSqn, fireTime.Format(time.RFC3339Nano))
-		tx.prevSqn = tx.held.Sqn
-		toSend = tx.held
-		tx.held = nil
+func (tx *EventChannel) drainLocked() []NgapMsg {
+	var out []NgapMsg
+	for {
+		next := (tx.prevSqn + 1) % sqnModulus
+		m, ok := tx.held[next]
+		if !ok {
+			break
+		}
+		delete(tx.held, next)
+		tx.prevSqn = next
+		out = append(out, m)
+	}
+	if len(tx.held) == 0 && tx.heldTimer != nil {
+		tx.heldTimer.Stop()
 		tx.heldTimer = nil
 	}
-	tx.seqMu.Unlock()
+	return out
+}
 
-	if toSend != nil {
-		tx.Message <- *toSend
+func (tx *EventChannel) onTimeout() {
+	tx.seqMu.Lock()
+	tx.heldTimer = nil
+	if len(tx.held) == 0 {
+		tx.seqMu.Unlock()
+		return
+	}
+	// give up on the gap: take the buffered sqn closest after prevSqn
+	best, bestDist := -1, sqnModulus
+	for s := range tx.held {
+		d := (s - tx.prevSqn - 1 + sqnModulus) % sqnModulus
+		if d < bestDist {
+			best, bestDist = s, d
+		}
+	}
+	m := tx.held[best]
+	delete(tx.held, best)
+	tx.prevSqn = best
+	out := append([]NgapMsg{m}, tx.drainLocked()...) // 4 follows 3 automatically
+	if len(tx.held) > 0 {                            // another gap remains
+		tx.heldTimer = time.AfterFunc(sqnGracePeriod, tx.onTimeout)
+	}
+	tx.seqMu.Unlock()
+	for _, m := range out {
+		tx.Message <- m
 	}
 }
+
+// func (tx *EventChannel) releaseHeldAfterTimeout(expectedSqn int) {
+// 	fireTime := time.Now()
+// 	tx.seqMu.Lock()
+// 	var toSend *NgapMsg
+// 	if tx.held != nil && tx.held.Sqn == expectedSqn {
+// 		tx.AmfUe.TxLog.Infof("grace period expired waiting for predecessor of sqn=%d, processing out of order", expectedSqn)
+// 		tx.AmfUe.TxLog.Infof("TIMEOUT-RELEASE sqn=%d prevSqnBefore=%d time=%s", expectedSqn, tx.prevSqn, fireTime.Format(time.RFC3339Nano))
+// 		tx.prevSqn = tx.held.Sqn
+// 		toSend = tx.held
+// 		tx.held = nil
+// 		tx.heldTimer = nil
+// 	}
+// 	tx.seqMu.Unlock()
+
+// 	if toSend != nil {
+// 		tx.Message <- *toSend
+// 	}
+// }
