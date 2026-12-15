@@ -293,3 +293,17 @@ func (tx *EventChannel) onTimeout() {
 // 		tx.Message <- *toSend
 // 	}
 // }
+
+func (tx *EventChannel) ResetSqn() {
+	tx.seqMu.Lock()
+	defer tx.seqMu.Unlock()
+
+	tx.prevSqn = -1          // forget the old counter
+	for k := range tx.held { // throw away anything buffered from the old session
+		delete(tx.held, k)
+	}
+	if tx.heldTimer != nil { // cancel any pending grace-period timer
+		tx.heldTimer.Stop()
+		tx.heldTimer = nil
+	}
+}
