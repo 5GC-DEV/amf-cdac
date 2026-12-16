@@ -197,8 +197,8 @@ func Dispatch(conn net.Conn, msg []byte) {
 					ran.Log.Warnln("security-protected NAS PDU too short to contain sqn")
 				} else {
 					sqn = int(nASPDU.Value[6])
-					sht := nASPDU.Value[1] & 0x0f
-					newSecCtx = sht == 3 || sht == 4
+					sht := nASPDU.Value[1] & 0x0f    // Extracts the Security Header Type (SHT) from the NAS PDU
+					newSecCtx = sht == 3 || sht == 4 // Identifies a new NAS security context (SHT 3 or 4).
 				}
 			}
 			ran.Log.Info("sqn: ", sqn)

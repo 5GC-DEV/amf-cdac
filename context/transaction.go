@@ -29,7 +29,7 @@ type EventChannel struct {
 	ConfigHandler func(s1, s2, s3 string, msg interface{})
 	seqMu         sync.Mutex
 	prevSqn       int             // last sqn actually processed; -1 = none yet
-	held          map[int]NgapMsg // changed: buffered out-of-order messages keyed by sqn
+	held          map[int]NgapMsg // buffered out-of-order messages keyed by sqn
 	heldTimer     *time.Timer
 }
 
@@ -92,6 +92,9 @@ func (tx *EventChannel) SubmitMessage(msg interface{}) {
 	tx.Message <- msg
 }
 
+// Handles incoming NGAP message sequencing based on SQN. Dispatches messages immediately when the expected SQN arrives,
+// buffers out-of-order messages, identifies late messages, and handles new security contexts by releasing buffered
+// messages before resetting the sequence.
 func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
 	if msg.Sqn < 0 {
 		tx.AmfUe.TxLog.Debugf("SEQ-BYPASS sqn=%d (no sqn, sent directly)", msg.Sqn)
@@ -152,6 +155,8 @@ func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
 	tx.seqMu.Unlock()
 }
 
+// Releases consecutively buffered messages in SQN order whenever the next expected SQN becomes available.
+// Updates prevSqn and stops the timer when the buffer becomes empty.
 func (tx *EventChannel) drainLocked() []NgapMsg {
 	var out []NgapMsg
 	for {
@@ -172,6 +177,9 @@ func (tx *EventChannel) drainLocked() []NgapMsg {
 	return out
 }
 
+// Handles missing SQN messages after the grace period expires. Selects the buffered message closest to the
+// expected SQN, dispatches it, and releases any subsequent consecutive messages. Restarts the timer if
+// buffered messages remain.
 func (tx *EventChannel) onTimeout() {
 	tx.seqMu.Lock()
 	tx.heldTimer = nil
@@ -203,6 +211,8 @@ func (tx *EventChannel) onTimeout() {
 	tx.seqMu.Unlock()
 }
 
+// Resets the SQN tracking state by clearing the previous SQN, discarding buffered messages, and stopping
+// any pending timer. Used when starting a new security context.
 func (tx *EventChannel) ResetSqn() {
 	tx.seqMu.Lock()
 	defer tx.seqMu.Unlock()
