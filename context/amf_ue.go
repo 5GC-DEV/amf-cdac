@@ -383,6 +383,7 @@ type NgapMsg struct {
 	NgapMsg   *ngapType.NGAPPDU
 	Ran       *AmfRan
 	Sqn       int
+	NewSecCtx bool
 }
 
 type SbiResponseMsg struct {
@@ -1093,6 +1094,8 @@ func (ue *AmfUe) NewEventChannel() (tx *EventChannel) {
 		Message: make(chan interface{}, 10),
 		Event:   make(chan string, 10),
 		AmfUe:   ue,
+		prevSqn: -1,
+		held:    make(map[int]NgapMsg),
 	}
 	// tx.Message <- msg
 	return tx

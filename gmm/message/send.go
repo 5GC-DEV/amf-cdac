@@ -204,6 +204,9 @@ func SendSecurityModeCommand(ue *context.RanUe, eapSuccess bool, eapMessage stri
 		ue.AmfUe.GmmLog.Errorln(err.Error())
 		return
 	}
+	if ue.AmfUe.EventChannel != nil {
+		ue.AmfUe.EventChannel.ResetSqn() // prevSqn = -1, clear held, stop timer
+	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 
 	amfUe := ue.AmfUe
