@@ -7,7 +7,6 @@
 package context
 
 import (
-	"sort"
 	"sync"
 	"time"
 
@@ -180,24 +179,6 @@ func (tx *EventChannel) SubmitNgapMessage(msg NgapMsg) {
 	heldBefore := len(tx.held)
 
 	switch {
-	case msg.NewSecCtx:
-		decision = "new-security-context"
-		// release anything buffered for the old context, in sqn order, ahead of this message
-		keys := make([]int, 0, len(tx.held))
-		for k := range tx.held {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		for _, k := range keys {
-			out = append(out, tx.held[k])
-			delete(tx.held, k)
-		}
-		if tx.heldTimer != nil {
-			tx.heldTimer.Stop()
-			tx.heldTimer = nil
-		}
-		tx.prevSqn = msg.Sqn
-		out = append(out, msg)
 	case sqndist == 0:
 		decision = "immediate"
 		tx.prevSqn = msg.Sqn
