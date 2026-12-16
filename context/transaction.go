@@ -162,6 +162,7 @@ func (tx *EventChannel) drainLocked() []NgapMsg {
 		}
 		delete(tx.held, next)
 		tx.prevSqn = next
+		tx.AmfUe.TxLog.Debugf("SEQ-DRAIN released held sqn=%d, prevSqn now %d", next, tx.prevSqn)
 		out = append(out, m)
 	}
 	if len(tx.held) == 0 && tx.heldTimer != nil {
@@ -175,6 +176,7 @@ func (tx *EventChannel) onTimeout() {
 	tx.seqMu.Lock()
 	tx.heldTimer = nil
 	if len(tx.held) == 0 {
+		tx.AmfUe.TxLog.Debugf("SEQ-TIMEOUT fired but held is empty, nothing to do")
 		tx.seqMu.Unlock()
 		return
 	}
@@ -193,10 +195,12 @@ func (tx *EventChannel) onTimeout() {
 	if len(tx.held) > 0 {                            // another gap remains
 		tx.heldTimer = time.AfterFunc(sqnGracePeriod, tx.onTimeout)
 	}
-	tx.seqMu.Unlock()
+	// tx.seqMu.Unlock()
 	for _, m := range out {
+		tx.AmfUe.TxLog.Debugf("SEQ-DISPATCH sqn=%d to channel (from timeout)", m.Sqn)
 		tx.Message <- m
 	}
+	tx.seqMu.Unlock()
 }
 
 func (tx *EventChannel) ResetSqn() {
