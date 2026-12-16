@@ -142,7 +142,6 @@ func Dispatch(conn net.Conn, msg []byte) {
 		return
 	}
 	sqn := -1
-	newSecCtx := false
 	switch pdu.Present {
 	case ngapType.NGAPPDUPresentInitiatingMessage:
 		if pdu.InitiatingMessage == nil {
@@ -197,8 +196,6 @@ func Dispatch(conn net.Conn, msg []byte) {
 					ran.Log.Warnln("security-protected NAS PDU too short to contain sqn")
 				} else {
 					sqn = int(nASPDU.Value[6])
-					sht := nASPDU.Value[1] & 0x0f    // Extracts the Security Header Type (SHT) from the NAS PDU
-					newSecCtx = sht == 3 || sht == 4 // Identifies a new NAS security context (SHT 3 or 4).
 				}
 			}
 			ran.Log.Info("sqn: ", sqn)
@@ -258,7 +255,6 @@ func Dispatch(conn net.Conn, msg []byte) {
 				NgapMsg:   pdu,
 				SctplbMsg: nil,
 				Sqn:       sqn,
-				NewSecCtx: newSecCtx,
 			}
 			if ranUe.Ran != nil {
 				if ranUe.Ran.GnbId == ran.GnbId {
