@@ -1083,6 +1083,7 @@ func (ue *AmfUe) SetEventChannel(handler func(*AmfUe, NgapMsg)) {
 		ue.EventChannel = ue.NewEventChannel()
 		ue.EventChannel.AmfUe = ue
 		ue.EventChannel.UpdateNgapHandler(handler)
+		ue.EventChannel.prevSqn = -1 // no message processed yet
 		go ue.EventChannel.Start()
 	}
 }
@@ -1093,6 +1094,7 @@ func (ue *AmfUe) NewEventChannel() (tx *EventChannel) {
 		Message: make(chan interface{}, 10),
 		Event:   make(chan string, 10),
 		AmfUe:   ue,
+		held:    make(map[int]NgapMsg),
 	}
 	// tx.Message <- msg
 	return tx

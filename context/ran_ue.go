@@ -106,7 +106,6 @@ func (ranUe *RanUe) Remove() error {
 	for index, ranUe1 := range ran.RanUeList {
 		if ranUe1 == ranUe {
 			ran.RanUeList = append(ran.RanUeList[:index], ran.RanUeList[index+1:]...)
-			logger.ContextLog.Debugf("Removed RanUe from RanUeList: AmfUeNgapId=%d RanUeNgapId=%d Index=%d ", ranUe.AmfUeNgapId, ranUe.RanUeNgapId, index)
 			break
 		}
 	}
@@ -120,6 +119,7 @@ func (ranUe *RanUe) Remove() error {
 	} else {
 		amfUeNGAPIDGenerator.FreeID(ranUe.AmfUeNgapId)
 	}
+	logger.ContextLog.Infof("Released Amfuengapid:%d, Ranuengapid:%d, ranue:%p", ranUe.AmfUeNgapId, &ranUe.RanUeNgapId, ranUe)
 	if amfUe != nil && AMF_Self().EnableDbStore {
 		StoreContextInDB(amfUe)
 	}

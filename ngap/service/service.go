@@ -52,6 +52,7 @@ type RingBuffer struct {
 }
 
 var ringBuffer *RingBuffer
+var closedConns sync.Map // conn -> struct{}
 
 type NGAPHandler struct {
 	HandleMessage      func(conn net.Conn, msg []byte)
@@ -422,4 +423,22 @@ func NewRingBuffer(size int) *RingBuffer {
 		rb.buffer[i].sequence = uint64(i)
 	}
 	return rb
+}
+
+func IsActive(conn net.Conn) bool {
+	if _, closed := closedConns.Load(conn); closed {
+		return false
+	}
+	// Only real SCTP conns are tracked in `connections`.
+	// Other net.Conn implementations (e.g. test doubles) are not registered there.
+	if _, isSCTP := conn.(*sctp.SCTPConn); isSCTP {
+		_, ok := connections.Load(conn)
+		return ok
+	}
+	return true
+}
+
+// MarkClosed is called as soon as we learn the association is ending.
+func MarkClosed(conn net.Conn) {
+	closedConns.Store(conn, struct{}{})
 }
