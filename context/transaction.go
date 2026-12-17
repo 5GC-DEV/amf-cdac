@@ -61,22 +61,33 @@ func (tx *EventChannel) Start() {
 	for {
 		select {
 		case msg := <-tx.Message:
+			recvAt := time.Now()
 			switch msg := msg.(type) {
 			case NasMsg:
+				tx.AmfUe.TxLog.Infof("HANDLER-START type=NAS recvAt=%s", recvAt.Format(time.RFC3339Nano))
 				tx.NasHandler(tx.AmfUe, msg)
+				tx.AmfUe.TxLog.Infof("HANDLER-END type=NAS duration=%v", time.Since(recvAt))
 			case NgapMsg:
+				tx.AmfUe.TxLog.Infof("HANDLER-START type=NGAP recvAt=%s", recvAt.Format(time.RFC3339Nano))
 				tx.NgapHandler(tx.AmfUe, msg)
+				tx.AmfUe.TxLog.Infof("HANDLER-END type=NGAP duration=%v", time.Since(recvAt))
 			case SbiMsg:
+				tx.AmfUe.TxLog.Infof("HANDLER-START type=SBI reqUri=%s recvAt=%s", msg.ReqUri, recvAt.Format(time.RFC3339Nano))
 				p_1, p_2, p_3, p_4 := tx.SbiHandler(msg.UeContextId, msg.ReqUri, msg.Msg)
+				tx.AmfUe.TxLog.Infof("HANDLER-END type=SBI reqUri=%s duration=%v", msg.ReqUri, time.Since(recvAt))
 				res := SbiResponseMsg{
 					RespData:       p_1,
 					LocationHeader: p_2,
 					ProblemDetails: p_3,
 					TransferErr:    p_4,
 				}
+				resultSendStart := time.Now()
 				msg.Result <- res
+				tx.AmfUe.TxLog.Infof("SBI-RESULT-SENT reqUri=%s blockedFor=%v", msg.ReqUri, time.Since(resultSendStart))
 			case ConfigMsg:
+				tx.AmfUe.TxLog.Infof("HANDLER-START type=CONFIG recvAt=%s", recvAt.Format(time.RFC3339Nano))
 				tx.ConfigHandler(msg.Supi, msg.Sst, msg.Sd, msg.Msg)
+				tx.AmfUe.TxLog.Infof("HANDLER-END type=CONFIG duration=%v", time.Since(recvAt))
 			}
 		case event := <-tx.Event:
 			if event == "quit" {

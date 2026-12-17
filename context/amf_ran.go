@@ -123,20 +123,29 @@ func (ran *AmfRan) RemoveAllUeInRan() {
 }
 
 func (ran *AmfRan) RanUeFindByRanUeNgapIDLocal(ranUeNgapID int64) *RanUe {
-	// TODO - need fix..Make this map so search is fast
+	var found *RanUe
+	nilSeen := false
+
 	ran.RanUeListLock.RLock()
-	defer ran.RanUeListLock.RUnlock()
 	for _, ranUe := range ran.RanUeList {
 		if ranUe == nil {
-			ran.Log.Error("ranue nil in the RanUeList")
-			return nil
+			nilSeen = true
+			continue
 		}
 		if ranUe.RanUeNgapId == ranUeNgapID {
-			return ranUe
+			found = ranUe
+			break
 		}
 	}
-	ran.Log.Infof("RanUe does not exist")
-	return nil
+	ran.RanUeListLock.RUnlock()
+
+	if nilSeen {
+		ran.Log.Error("nil entry in RanUeList")
+	}
+	if found == nil {
+		ran.Log.Infof("RanUe does not exist: RanUeNgapId=%d", ranUeNgapID)
+	}
+	return found
 }
 
 func (ran *AmfRan) RanUeFindByRanUeNgapID(ranUeNgapID int64) *RanUe {
