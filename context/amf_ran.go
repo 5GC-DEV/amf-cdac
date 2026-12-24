@@ -122,6 +122,8 @@ func (ran *AmfRan) RemoveAllUeInRan() {
 	}
 }
 
+// Searches for a RanUe by RanUeNgapId while safely handling nil entries.
+// Logs nil entries and releases the read lock before logging.
 func (ran *AmfRan) RanUeFindByRanUeNgapIDLocal(ranUeNgapID int64) *RanUe {
 	var found *RanUe
 	nilSeen := false

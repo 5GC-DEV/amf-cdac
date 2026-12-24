@@ -51,8 +51,10 @@ type RingBuffer struct {
 	_          [56]byte
 }
 
-var ringBuffer *RingBuffer
-var closedConns sync.Map // conn -> struct{}
+var (
+	ringBuffer  *RingBuffer
+	closedConns sync.Map // conn -> struct{}
+)
 
 type NGAPHandler struct {
 	HandleMessage      func(conn net.Conn, msg []byte)
