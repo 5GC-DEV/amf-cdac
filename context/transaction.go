@@ -7,10 +7,9 @@
 package context
 
 import (
+	"context"
 	"sync"
 	"time"
-
-	"context"
 
 	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 )

@@ -146,7 +146,7 @@ func (ran *AmfRan) NewRanUe(ranUeNgapID int64) (*RanUe, error) {
 	ran.RanUeList[ranUeNgapID] = &ranUe
 	ran.ranStateMu.Unlock()
 	self.RanUePool.Store(ranUe.AmfUeNgapId, &ranUe)
-	ran.Log.Debugf("allocated amfuengapid: %d, ranuengapid:%d, ranue:%p", ranUe.AmfUeNgapId, ranUe.RanUeNgapId, ranUe)
+	ran.Log.Debugf("allocated amfuengapid: %d, ranuengapid:%d", ranUe.AmfUeNgapId, ranUe.RanUeNgapId)
 	return &ranUe, nil
 }
 

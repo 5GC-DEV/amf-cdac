@@ -25,6 +25,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+const labelSuci = "suci"
+const labelAmfid = "amf_id"
+const labelResult = "result"
+
 // AmfStats captures AMF level stats
 type AmfStats struct {
 	ngapMsg              *prometheus.CounterVec
@@ -67,7 +71,7 @@ func initAmfStats() *AmfStats {
 		ngapMsg: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ngap_messages_total",
 			Help: "ngap interface counters",
-		}, []string{"amf_id", "msg_type", "direction", "result", "reason"}),
+		}, []string{"labelAmfid", "msg_type", "direction", "labelResult", "reason"}),
 
 		gnbSessionProfile: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gnb_session_profile",
@@ -77,47 +81,47 @@ func initAmfStats() *AmfStats {
 		ueReg: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_ue_registrations_total",
 			Help: "Counter of total UE Registrations",
-		}, []string{"amf_id", "result"}),
+		}, []string{"labelAmfid", "labelResult"}),
 
 		ueDeregistered: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ue_deregistered_total",
 			Help: "ue deregistration stats",
-		}, []string{"amf_id", "msg_type", "direction", "result"}),
+		}, []string{"labelAmfid", "msg_type", "direction", "labelResult"}),
 
 		ueConnRelease: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_ue_connection_release",
 			Help: "count of ue release",
-		}, []string{"amf_id", "ran_Ue_Ngap_Id", "direction", "result"}),
+		}, []string{"labelAmfid", "ran_Ue_Ngap_Id", "direction", "labelResult"}),
 
 		gnbDisconnect: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_gnb_disconnected",
 			Help: "gnb disconnection counters",
-		}, []string{"id", "ip", "result"}),
+		}, []string{"id", "ip", "labelResult"}),
 
 		ueAuthFail: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_ue_authentication_fail",
 			Help: "ue authentication fail counters ",
-		}, []string{"amf_id", "suci", "ausf_id", "result"}),
+		}, []string{"labelAmfid", "labelSuci", "ausf_id", "labelResult"}),
 
 		pagingFail: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_ue_paging_failures",
 			Help: "ue paging failure counters ",
-		}, []string{"amf_id", "suci", "result"}),
+		}, []string{"labelAmfid", "labelSuci", "labelResult"}),
 
 		xnHandoverFail: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_xn_handover_failures",
 			Help: "xn handover failure counters",
-		}, []string{"amf_id", "suci", "target_gnbip", "result"}),
+		}, []string{"labelAmfid", "labelSuci", "target_gnbip", "labelResult"}),
 
 		n2HandoverFail: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "amf_n2_handover_failures",
 			Help: "n2 handover failure counters",
-		}, []string{"amf_id", "suci", "target_gnbip", "result"}),
+		}, []string{"labelAmfid", "labelSuci", "target_gnbip", "labelResult"}),
 
 		nfNonReachable: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "nf_nonreachable_total",
 			Help: "nf non reachable counters",
-		}, []string{"amf_id", "nrf_uri", "result"}),
+		}, []string{"labelAmfid", "nrf_uri", "labelResult"}),
 
 		noOfUeConnect: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "ue_connected_total",

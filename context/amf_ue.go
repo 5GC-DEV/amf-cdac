@@ -1980,7 +1980,11 @@ func (ue *AmfUe) AccessTypeForRemoval() models.AccessType {
 
 // PublishUeCtxtInfo updates the Prometheus subscriber metrics for this UE.
 func (ueContext *AmfUe) PublishUeCtxtInfo() {
-	state := ueContext.State[models.ACCESSTYPE__3_GPP_ACCESS].Current()
+	ueState := ueContext.State[models.ACCESSTYPE__3_GPP_ACCESS]
+	if ueState == nil {
+		return
+	}
+	state := ueState.Current()
 	op := getPublishUeCtxtInfoOp(state)
 	metrics.UpdateCoreSubscriber(ueContext.Supi, "", string(state), op)
 	metrics.IncrementAmfSvcStats(ueContext.ServingAMF.NfId, op)

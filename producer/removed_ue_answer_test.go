@@ -31,7 +31,6 @@ func removedAfterLookup(t *testing.T, supi string) *context.AmfUe {
 // and every service handler has to pass that on. One read only the procedure's own
 // error type and reported 201 Created with no body instead.
 func TestEveryServiceRequestForARemovedUeIsAnsweredWithAnError(t *testing.T) {
-
 	ueContextRelease := models.UEContextRelease{}
 	ueContextRelease.SetNgapCause(models.NgApCause{Group: 1, Value: 1})
 	deregistrationData := models.DeregistrationData{}

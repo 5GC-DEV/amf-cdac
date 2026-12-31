@@ -888,7 +888,7 @@ func HandleInitialRegistration(ctx ctxt.Context, ue *context.AmfUe, anType model
 			// query the NSSF with none. A UDM that did not answer says nothing about the
 			// subscriber, so the answer is congestion: sent without a T3346 value it is an
 			// abnormal case (TS 24.501 5.5.1.2.7), and the UE retries on T3511 and then T3502.
-			rejectAndTearDownForRegistration(ue, ranUe, anType, nasMessage.Cause5GMMCongestion)
+			rejectAndTearDownForRegistration(ue, ranUe, nasMessage.Cause5GMMCongestion)
 
 			return fmt.Errorf("slice subscription could not be fetched: %w", err)
 		}
@@ -908,7 +908,7 @@ func HandleInitialRegistration(ctx ctxt.Context, ue *context.AmfUe, anType model
 		// USIM as invalid for 5GS until it is switched off, the UICC is removed or T3245
 		// expires. It answers an empty allowed NSSAI the UDM actually returned; a UDM that
 		// could not be reached was answered above, with congestion.
-		rejectAndTearDownForRegistration(ue, ranUe, anType, nasMessage.Cause5GMM5GSServicesNotAllowed)
+		rejectAndTearDownForRegistration(ue, ranUe, nasMessage.Cause5GMM5GSServicesNotAllowed)
 		metrics.IncrementUeRegStats(context.AMF_Self().NfId, "failure")
 		metrics.SetNoOfUeConnectionStats(context.AMF_Self().NfId, ue.Suci, ue.Guti, 0)
 		return fmt.Errorf("allowed nssai list is nil")
@@ -1003,7 +1003,7 @@ func HandleInitialRegistration(ctx ctxt.Context, ue *context.AmfUe, anType model
 		} else {
 			ue.GmmLog.Errorf("AM Policy Control Create Error[%+v]", err)
 		}
-		rejectAndTearDownForRegistration(ue, ranUe, anType, nasMessage.Cause5GMMCongestion)
+		rejectAndTearDownForRegistration(ue, ranUe, nasMessage.Cause5GMMCongestion)
 		metrics.IncrementUeRegStats(context.AMF_Self().NfId, "failure")
 		metrics.SetNoOfUeConnectionStats(context.AMF_Self().NfId, ue.Suci, ue.Guti, 0)
 		return err
@@ -1585,7 +1585,7 @@ func getSubscribedNssai(ctx ctxt.Context, ue *context.AmfUe) error {
 // what the attempt left: it releases N2 and removes the UE. After a congestion reject the UE
 // retries, and a context left in ContextSetup would take that retry for a state mismatch and
 // drop it.
-func rejectAndTearDownForRegistration(ue *context.AmfUe, ranUe *context.RanUe, anType models.AccessType, cause uint8) {
+func rejectAndTearDownForRegistration(ue *context.AmfUe, ranUe *context.RanUe, cause uint8) {
 	sendRegistrationRejectForRegistration(ranUe, cause, "")
 	ngap_message.SendUEContextReleaseCommand(ranUe, context.UeContextN2NormalRelease,
 		ngapType.CausePresentNas, ngapType.CauseNasPresentNormalRelease)

@@ -727,7 +727,6 @@ func HandleNGSetupRequest(ran *context.AmfRan, message *ngapType.NGAPPDU) {
 			}
 			capOfSupportTai := cap(ran.SupportedTAList)
 			for j := 0; j < len(supportedTAItem.BroadcastPLMNList.List); j++ {
-				supportedTAI := context.NewSupportedTAI()
 				supportedTAI.Tai.Tac = tac
 				supportedTAI.RatInformation = ratInformation
 				broadcastPLMNItem := supportedTAItem.BroadcastPLMNList.List[j]
@@ -3546,18 +3545,25 @@ func HandlePathSwitchRequest(ctx ctxt.Context, ran *context.AmfRan, message *nga
 	}
 
 	if uESecurityCapabilities != nil {
-		amfUe.UESecurityCapability.SetEA1_128_5G((uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes[0] & 0x80) >> 7)
-		amfUe.UESecurityCapability.SetEA2_128_5G((uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes[0] & 0x40) >> 6)
-		amfUe.UESecurityCapability.SetEA3_128_5G((uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes[0] & 0x20) >> 5)
-		amfUe.UESecurityCapability.SetIA1_128_5G((uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes[0] & 0x80) >> 7)
-		amfUe.UESecurityCapability.SetIA2_128_5G((uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes[0] & 0x40) >> 6)
-		amfUe.UESecurityCapability.SetIA3_128_5G((uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes[0] & 0x20) >> 5)
-		// not support any E-UTRA algorithms
+		// UESecurityCapabilities has CRITICALITY ignore in PathSwitchRequest
+		// (TS 38.413, PathSwitchRequestIEs). BIT STRING (SIZE(16,...)) must be
+		// at least 2 bytes; when the APER extension bit is set the decoder may
+		// return fewer bytes. Guard against that to avoid an index panic.
+		if len(uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes) < 2 ||
+			len(uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes) < 2 {
+			ran.Log.Warnln("UESecurityCapabilities bit string too short in PathSwitchRequest; ignoring IE per TS 38.413 PathSwitchRequestIEs criticality IGNORE")
+		} else {
+			amfUe.UESecurityCapability.SetEA1_128_5G((uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes[0] & 0x80) >> 7)
+			amfUe.UESecurityCapability.SetEA2_128_5G((uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes[0] & 0x40) >> 6)
+			amfUe.UESecurityCapability.SetEA3_128_5G((uESecurityCapabilities.NRencryptionAlgorithms.Value.Bytes[0] & 0x20) >> 5)
+			amfUe.UESecurityCapability.SetIA1_128_5G((uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes[0] & 0x80) >> 7)
+			amfUe.UESecurityCapability.SetIA2_128_5G((uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes[0] & 0x40) >> 6)
+			amfUe.UESecurityCapability.SetIA3_128_5G((uESecurityCapabilities.NRintegrityProtectionAlgorithms.Value.Bytes[0] & 0x20) >> 5)
+			// not support any E-UTRA algorithms
+		}
 	}
 
-	if rANUENGAPID != nil {
-		ranUe.RanUeNgapId = rANUENGAPID.Value
-	}
+	ranUe.SetRanUeNgapId(rANUENGAPID.Value)
 
 	ranUe.UpdateLocation(userLocationInformation)
 
@@ -4564,17 +4570,23 @@ func HandleRanConfigurationUpdate(ran *context.AmfRan, message *ngapType.NGAPPDU
 		// semantics as NG Setup - but only once the update as a whole is accepted; staging
 		// it here keeps a rename and a rejected TA list from being applied independently
 		// of each other.
+
 		candidateTAList := context.NewSupportedTAIList()
+		capOfSupportTai := cap(candidateTAList) // CHANGED (moved here from inside the loop)
 
 		for i := 0; i < len(supportedTAList.List); i++ {
 			supportedTAItem := supportedTAList.List[i]
 			tac := hex.EncodeToString(supportedTAItem.TAC.Value)
-			capOfSupportTai := cap(ran.SupportedTAList)
+			// CHANGED: removed capOfSupportTai := cap(ran.SupportedTAList)
 			for j := 0; j < len(supportedTAItem.BroadcastPLMNList.List); j++ {
 				supportedTAI := context.NewSupportedTAI()
 				supportedTAI.Tai.Tac = tac
 				broadcastPLMNItem := supportedTAItem.BroadcastPLMNList.List[j]
-				plmnId, _ := ngapconv.PlmnIdToModels(broadcastPLMNItem.PLMNIdentity)
+				plmnId, err := ngapconv.PlmnIdToModels(broadcastPLMNItem.PLMNIdentity)
+				if err != nil {
+					logger.NgapLog.Warnf("invalid PLMN identity: %v", err)
+					continue
+				}
 				supportedTAI.Tai.PlmnId = plmnId
 				capOfSNssaiList := cap(supportedTAI.SNssaiList)
 				for k := 0; k < len(broadcastPLMNItem.TAISliceSupportList.List); k++ {
@@ -4597,8 +4609,8 @@ func HandleRanConfigurationUpdate(ran *context.AmfRan, message *ngapType.NGAPPDU
 				ran.Log.Debug("mcc from RAN: ", mccRAN)
 				ran.Log.Debug("mnc from RAN: ", mncRAN)
 				// End of Modification
-				if len(ran.SupportedTAList) < capOfSupportTai {
-					ran.SupportedTAList = append(ran.SupportedTAList, supportedTAI)
+				if len(candidateTAList) < capOfSupportTai { // CHANGED
+					candidateTAList = append(candidateTAList, supportedTAI) // CHANGED
 				} else {
 					break
 				}
@@ -4625,7 +4637,7 @@ func HandleRanConfigurationUpdate(ran *context.AmfRan, message *ngapType.NGAPPDU
 			}
 		}
 
-		if len(ran.SupportedTAList) == 0 {
+		if len(candidateTAList) == 0 { // CHANGED
 			ran.Log.Warnln("RanConfigurationUpdate failure: No supported TA exist in RanConfigurationUpdate")
 			cause.Present = ngapType.CausePresentMisc
 			cause.Misc = &ngapType.CauseMisc{
@@ -4643,7 +4655,7 @@ func HandleRanConfigurationUpdate(ran *context.AmfRan, message *ngapType.NGAPPDU
 				tacList = append(tacList, taiList[i].Tac)
 				ran.Log.Debug("taclist: ", tacList)
 			}
-			for i, tai := range ran.SupportedTAList {
+			for i, tai := range candidateTAList { // CHANGED
 				tacRAN = tai.Tai.Tac
 				if context.InTaiList(tai.Tai, taiList) {
 					ran.Log.Debugf("SERVED_TAI_INDEX[%d]", i)
