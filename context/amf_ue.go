@@ -326,8 +326,8 @@ func (ue *AmfUe) MarshalJSON() ([]byte, error) {
 			gnbId = ranUe.Ran.GnbId
 		}
 	}
-	ue.RanUeMu.RUnlock()
 	ue.StateMu.RLock()
+	defer ue.StateMu.RUnlock()
 	for access, state := range ue.State {
 		stateVal[access] = string(state.Current())
 	}
@@ -1958,12 +1958,12 @@ func getPublishUeCtxtInfoOp(state fsm.StateType) string {
 
 // otherAccessType returns the access type other than the one given, since a UE only ever has the
 // two (3GPP and non-3GPP).
-func otherAccessType(accessType models.AccessType) models.AccessType {
-	if accessType == models.ACCESSTYPE__3_GPP_ACCESS {
-		return models.ACCESSTYPE_NON_3_GPP_ACCESS
-	}
-	return models.ACCESSTYPE__3_GPP_ACCESS
-}
+// func otherAccessType(accessType models.AccessType) models.AccessType {
+// 	if accessType == models.ACCESSTYPE__3_GPP_ACCESS {
+// 		return models.ACCESSTYPE_NON_3_GPP_ACCESS
+// 	}
+// 	return models.ACCESSTYPE__3_GPP_ACCESS
+// }
 
 // AccessTypeForRemoval picks an access type to key a whole-UE removal's Kafka Del on, for SBI
 // procedures (e.g. UE context release, inter-AMF registration status transfer) that remove the UE
