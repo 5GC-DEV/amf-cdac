@@ -28,8 +28,8 @@ func TestRebuildAllowedNssaiFromRequestedDeduplicates(t *testing.T) {
 		{ServingSnssai: models.Snssai{Sst: 1, Sd: new("010203")}},
 	}
 
-	needSliceSelection := rebuildAllowedNssaiFromRequested(ue, models.ACCESSTYPE__3_GPP_ACCESS, requested)
-	if needSliceSelection {
+	anyallowed := rebuildAllowedNssaiFromRequested(ue, models.ACCESSTYPE__3_GPP_ACCESS, requested)
+	if !anyallowed {
 		t.Fatal("expected subscribed requested NSSAI to avoid NSSF selection")
 	}
 	if got := len(ue.AllowedNssai[models.ACCESSTYPE__3_GPP_ACCESS]); got != 1 {

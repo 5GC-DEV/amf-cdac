@@ -1145,17 +1145,21 @@ func (ue *AmfUe) InAllowedNssai(targetSNssai models.Snssai, anType models.Access
 	return false
 }
 
-func (ue *AmfUe) InSubscribedNssai(targetSNssai models.Snssai) bool {
-	logger.ContextLog.Debug("ue.SubscribedNssai", ue.SubscribedNssai)
-	for _, sNssai := range ue.SubscribedNssai {
-		logger.ContextLog.Info("sst:", sNssai.SubscribedSnssai.Sst, ", sd:", sNssai.SubscribedSnssai.Sd, "in core")
-		logger.ContextLog.Info("sst:", targetSNssai.Sst, ", sd:", targetSNssai.Sd, "from gNB")
-		if sNssai.SubscribedSnssai.Sst == targetSNssai.Sst &&
-			sNssai.SubscribedSnssai.Sd == targetSNssai.Sd {
+func (ue *AmfUe) InSubscribedNssai(target *models.Snssai) bool {
+	// 1. Exact match on SST and SD (compares the SD text, not the pointer)
+	for _, sub := range ue.SubscribedNssai {
+		s := sub.SubscribedSnssai
+		if s.Sst == target.Sst && s.GetSd() == target.GetSd() {
 			return true
-		} else if sNssai.SubscribedSnssai.Sst == targetSNssai.Sst && targetSNssai.Sd == nil {
-			targetSNssai.Sd = sNssai.SubscribedSnssai.Sd
-			return true
+		}
+	}
+	// 2. UE sent SST only: accept it and fill in the subscribed SD
+	if target.Sd == nil {
+		for _, sub := range ue.SubscribedNssai {
+			if sub.SubscribedSnssai.Sst == target.Sst {
+				target.Sd = sub.SubscribedSnssai.Sd
+				return true
+			}
 		}
 	}
 	return false

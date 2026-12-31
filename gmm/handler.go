@@ -1788,7 +1788,7 @@ func rebuildAllowedNssaiFromRequested(
 		ue.GmmLog.Debug("reg req Sst: ", requested.ServingSnssai.Sst)
 		ue.GmmLog.Debug("reg req Sd: ", requested.ServingSnssai.Sd)
 
-		if ue.InSubscribedNssai(requested.ServingSnssai) {
+		if ue.InSubscribedNssai(&requested.ServingSnssai) {
 			allowed := models.AllowedSnssai{
 				AllowedSnssai: models.Snssai{
 					Sst: requested.ServingSnssai.Sst,
