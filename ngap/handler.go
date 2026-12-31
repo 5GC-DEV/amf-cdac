@@ -136,6 +136,10 @@ func FetchRanUeContext(ran *context.AmfRan, message *ngapType.NGAPPDU) (*context
 					ran.Log.Debugln("decode IE 5G-S-TMSI")
 				}
 			}
+			if rANUENGAPID == nil {
+				ran.Log.Errorln("RANUENGAPID IE missing from InitialUEMessage")
+				return nil, nil
+			}
 			ranUe = ran.RanUeFindByRanUeNgapID(rANUENGAPID.Value)
 			if ranUe == nil {
 				var err error
