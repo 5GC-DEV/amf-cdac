@@ -144,7 +144,7 @@ func FetchRanUeContext(ran *context.AmfRan, message *ngapType.NGAPPDU) (*context
 			if ranUe == nil {
 				var err error
 
-				if fiveGSTMSI != nil && rANUENGAPID != nil {
+				if fiveGSTMSI != nil {
 					servedGuami := amfSelf.ServedGuamiList[0]
 
 					// <5G-S-TMSI> := <AMF Set ID><AMF Pointer><5G-TMSI>
