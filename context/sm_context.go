@@ -10,8 +10,8 @@ package context
 import (
 	"sync"
 
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 type SmContext struct {
@@ -40,7 +40,7 @@ type SmContext struct {
 	UlNASTransportVal *nasMessage.ULNASTransport
 	DuplicatedVal     bool
 
-	SmfProfiles []models.NfProfile
+	SmfProfiles []models.NFProfileDiscovery
 }
 
 func NewSmContext(pduSessionID int32) *SmContext {

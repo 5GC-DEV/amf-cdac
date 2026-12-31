@@ -7,10 +7,10 @@
 package message
 
 import (
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/nas-cdac/nasType"
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/nas-cdac/v2/nasType"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
 	ngap_message "github.com/omec-project/amf/ngap/message"
@@ -18,31 +18,43 @@ import (
 )
 
 // backOffTimerUint = 7 means backoffTimer is null
-func SendDLNASTransport(ue *context.RanUe, payloadContainerType uint8, nasPdu []byte,
+func SendDLNASTransport(ue *context.RanUe, anType models.AccessType, payloadContainerType uint8, nasPdu []byte,
 	pduSessionId int32, cause uint8, backOffTimerUint *uint8, backOffTimer uint8,
 ) {
-	ue.AmfUe.GmmLog.Infoln("send DL NAS Transport")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send DL NAS Transport")
 	var causePtr *uint8
 	if cause != 0 {
 		causePtr = &cause
 	}
-	nasMsg, err := BuildDLNASTransport(ue.AmfUe, payloadContainerType, nasPdu,
+	nasMsg, err := BuildDLNASTransport(amfUe, anType, payloadContainerType, nasPdu,
 		uint8(pduSessionId), causePtr, backOffTimerUint, backOffTimer)
 	if err != nil {
-		ue.AmfUe.GmmLog.Error(err.Error())
+		amfUe.GmmLog.Error(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 }
 
 func SendNotification(ue *context.RanUe, nasMsg []byte) {
-	ue.AmfUe.GmmLog.Infoln("send Notification")
-
-	amfUe := ue.AmfUe
-	if amfUe == nil {
-		ue.AmfUe.GmmLog.Errorln("AmfUe is nil")
+	if ue == nil {
+		logger.GmmLog.Errorln("RanUe is nil")
 		return
 	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Errorln("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Notification")
 
 	if context.AMF_Self().T3565Cfg.Enable {
 		cfg := context.AMF_Self().T3565Cfg
@@ -51,8 +63,8 @@ func SendNotification(ue *context.RanUe, nasMsg []byte) {
 			ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 		}, func() {
 			amfUe.GmmLog.Warnf("T3565 Expires %d times, abort notification procedure", cfg.MaxRetryTimes)
-			if amfUe.GetOnGoing(models.AccessType__3_GPP_ACCESS).Procedure != context.OnGoingProcedureN2Handover {
-				callback.SendN1N2TransferFailureNotification(amfUe, models.N1N2MessageTransferCause_UE_NOT_RESPONDING)
+			if amfUe.GetOnGoing(models.ACCESSTYPE__3_GPP_ACCESS).Procedure != context.OnGoingProcedureN2Handover {
+				callback.SendN1N2TransferFailureNotification(amfUe, models.N1N2MESSAGETRANSFERCAUSE_UE_NOT_RESPONDING)
 			}
 			amfUe.T3565 = nil // clear the timer
 		})
@@ -60,11 +72,20 @@ func SendNotification(ue *context.RanUe, nasMsg []byte) {
 }
 
 func SendIdentityRequest(ue *context.RanUe, typeOfIdentity uint8) {
-	ue.AmfUe.GmmLog.Infoln("send Identity Request")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Identity Request")
 
 	nasMsg, err := BuildIdentityRequest(typeOfIdentity)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
@@ -72,7 +93,7 @@ func SendIdentityRequest(ue *context.RanUe, typeOfIdentity uint8) {
 
 func SendAuthenticationRequest(ue *context.RanUe) {
 	if ue == nil {
-		logger.GmmLog.Error("ue is nil while sending authentication request")
+		logger.GmmLog.Error("RanUe is nil")
 		return
 	}
 	amfUe := ue.AmfUe
@@ -103,19 +124,45 @@ func SendAuthenticationRequest(ue *context.RanUe) {
 		}, func() {
 			amfUe.GmmLog.Warnf("T3560 Expires %d times, abort authentication procedure & ongoing 5GMM procedure",
 				cfg.MaxRetryTimes)
-			amfUe.Remove()
+			accessType := models.ACCESSTYPE__3_GPP_ACCESS
+			if ue.Ran != nil {
+				accessType = ue.Ran.AnType
+			}
+			// Remove() deletes the whole UE; publish the Del first or a resolved-SUPI subscriber is
+			// left stale in Kafka (the Add published on SUPI resolution never gets a matching Del).
+			// Serialized with the EventChannel so this can't race an in-flight NAS message for the
+			// same UE (e.g. a concurrent AuthenticationResponse publishing an Add). Re-checked inside
+			// the closure: an AuthenticationResponse already queued ahead of this one can advance the
+			// UE past Authentication before this runs, and this abort is then stale.
+			amfUe.RunSerialized(func() {
+				if amfUe.State[accessType].Current() != context.Authentication {
+					amfUe.GmmLog.Infof("T3560 abort for accessType[%v] is stale (state is now %v); skipping removal",
+						accessType, amfUe.State[accessType].Current())
+					return
+				}
+				amfUe.Remove()
+			})
 		})
 	}
 }
 
-func SendServiceAccept(ue *context.RanUe, pDUSessionStatus *[16]bool, reactivationResult *[16]bool,
+func SendServiceAccept(ue *context.RanUe, anType models.AccessType, pDUSessionStatus *[16]bool, reactivationResult *[16]bool,
 	errPduSessionId, errCause []uint8,
 ) {
-	ue.AmfUe.GmmLog.Infoln("send Service Accept")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Service Accept")
 
-	nasMsg, err := BuildServiceAccept(ue.AmfUe, pDUSessionStatus, reactivationResult, errPduSessionId, errCause)
+	nasMsg, err := BuildServiceAccept(amfUe, anType, pDUSessionStatus, reactivationResult, errPduSessionId, errCause)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
@@ -132,21 +179,34 @@ func SendConfigurationUpdateCommand(amfUe *context.AmfUe, accessType models.Acce
 		return
 	}
 	mobilityRestrictionList := ngap_message.BuildIEMobilityRestrictionList(amfUe)
-	ngap_message.SendDownlinkNasTransport(amfUe.RanUe[accessType], nasMsg, &mobilityRestrictionList)
+	ngap_message.SendDownlinkNasTransport(amfUe.GetRanUe(accessType), nasMsg, &mobilityRestrictionList)
 }
 
 func SendAuthenticationReject(ue *context.RanUe, eapMsg string) {
-	ue.AmfUe.GmmLog.Infoln("send Authentication Reject")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Authentication Reject")
 
-	nasMsg, err := BuildAuthenticationReject(ue.AmfUe, eapMsg)
+	nasMsg, err := BuildAuthenticationReject(amfUe, eapMsg)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 }
 
 func SendAuthenticationResult(ue *context.RanUe, eapSuccess bool, eapMsg string) {
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
 	if ue.AmfUe == nil {
 		logger.GmmLog.Errorln("AmfUe is nil")
 		return
@@ -163,11 +223,20 @@ func SendAuthenticationResult(ue *context.RanUe, eapSuccess bool, eapMsg string)
 }
 
 func SendServiceReject(ue *context.RanUe, pDUSessionStatus *[16]bool, cause uint8) {
-	ue.AmfUe.GmmLog.Infoln("send Service Reject")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Service Reject")
 
 	nasMsg, err := BuildServiceReject(pDUSessionStatus, cause)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
@@ -176,11 +245,20 @@ func SendServiceReject(ue *context.RanUe, pDUSessionStatus *[16]bool, cause uint
 // T3502: This IE may be included to indicate a value for timer T3502 during the initial registration
 // eapMessage: if the REGISTRATION REJECT message is used to convey EAP-failure message
 func SendRegistrationReject(ue *context.RanUe, cause5GMM uint8, eapMessage string) {
-	ue.AmfUe.GmmLog.Infoln("send Registration Reject")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Registration Reject")
 
-	nasMsg, err := BuildRegistrationReject(ue.AmfUe, cause5GMM, eapMessage)
+	nasMsg, err := BuildRegistrationReject(amfUe, cause5GMM, eapMessage)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
@@ -188,25 +266,24 @@ func SendRegistrationReject(ue *context.RanUe, cause5GMM uint8, eapMessage strin
 
 // eapSuccess: only used when authType is EAP-AKA', set the value to false if authType is not EAP-AKA'
 // eapMessage: only used when authType is EAP-AKA', set the value to "" if authType is not EAP-AKA'
-func SendSecurityModeCommand(ue *context.RanUe, eapSuccess bool, eapMessage string) {
+func SendSecurityModeCommand(ue *context.RanUe, anType models.AccessType, eapSuccess bool, eapMessage string) {
 	if ue == nil {
-		logger.GmmLog.Error("ue nil while sending securitymodecommand")
+		logger.GmmLog.Error("RanUe is nil")
 		return
 	}
-	if ue.AmfUe == nil {
-		logger.GmmLog.Error("amfue nil while sending securitymodecommand")
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
 		return
 	}
-	ue.AmfUe.GmmLog.Infoln("send Security Mode Command")
+	amfUe.GmmLog.Infoln("send Security Mode Command")
 
-	nasMsg, err := BuildSecurityModeCommand(ue.AmfUe, eapSuccess, eapMessage)
+	nasMsg, err := BuildSecurityModeCommand(amfUe, anType, eapSuccess, eapMessage)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
-
-	amfUe := ue.AmfUe
 	if amfUe != nil {
 		if context.AMF_Self().T3560Cfg.Enable {
 			cfg := context.AMF_Self().T3560Cfg
@@ -215,26 +292,46 @@ func SendSecurityModeCommand(ue *context.RanUe, eapSuccess bool, eapMessage stri
 				ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 			}, func() {
 				amfUe.GmmLog.Warnf("T3560 Expires %d times, abort security mode control procedure", cfg.MaxRetryTimes)
-				amfUe.Remove()
+				// Remove() deletes the whole UE; publish the Del first or a resolved-SUPI subscriber is
+				// left stale in Kafka (the Add published on SUPI resolution never gets a matching Del).
+				// Serialized with the EventChannel so this can't race an in-flight NAS message for the
+				// same UE (e.g. a concurrent SecurityModeComplete publishing a Mod). Re-checked inside the
+				// closure: a response already queued ahead of this one can advance the UE past
+				// SecurityMode before this runs, and this abort is then stale.
+				amfUe.RunSerialized(func() {
+					if amfUe.State[anType].Current() != context.SecurityMode {
+						amfUe.GmmLog.Infof("T3560 abort for accessType[%v] is stale (state is now %v); skipping removal",
+							anType, amfUe.State[anType].Current())
+						return
+					}
+					amfUe.Remove()
+				})
 			})
 		}
 	}
 }
 
 func SendDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrationRequired bool, cause5GMM uint8) {
-	ue.AmfUe.GmmLog.Infoln("send Deregistration Request")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Deregistration Request")
 
 	// setting accesstype
-	ue.AmfUe.DeregistrationTargetAccessType = accessType
+	amfUe.DeregistrationTargetAccessType = accessType
 
 	nasMsg, err := BuildDeregistrationRequest(ue, accessType, reRegistrationRequired, cause5GMM)
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
-
-	amfUe := ue.AmfUe
 
 	if context.AMF_Self().T3522Cfg.Enable {
 		cfg := context.AMF_Self().T3522Cfg
@@ -244,32 +341,70 @@ func SendDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrati
 		}, func() {
 			amfUe.GmmLog.Warnf("T3522 Expires %d times, abort deregistration procedure", cfg.MaxRetryTimes)
 			amfUe.T3522 = nil // clear the timer
+			// Remove() deletes the whole UE; publish the Del first or a resolved-SUPI subscriber is
+			// left stale in Kafka (the Add published on SUPI resolution never gets a matching Del).
+			// Serialized with the EventChannel so this can't race an in-flight NAS message for the
+			// same UE (e.g. a concurrent DeregistrationAccept publishing a Del itself). Each branch
+			// re-checks inside the closure that the access is still DeregistrationInitiated: a
+			// DeregistrationAccept already queued ahead of this one can advance the UE past it before
+			// this runs, and this abort is then stale.
 			switch accessType {
 			case nasMessage.AccessType3GPP:
 				amfUe.GmmLog.Warnln("UE accessType[3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType__3_GPP_ACCESS].Set(context.Deregistered)
-				amfUe.Remove()
+				amfUe.RunSerialized(func() {
+					if amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Current() != context.DeregistrationInitiated {
+						amfUe.GmmLog.Infof("T3522 abort for accessType[3GPP] is stale (state is now %v); skipping removal",
+							amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Current())
+						return
+					}
+					amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Set(context.Deregistered)
+					amfUe.Remove()
+				})
 			case nasMessage.AccessTypeNon3GPP:
 				amfUe.GmmLog.Warnln("UE accessType[Non3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType_NON_3_GPP_ACCESS].Set(context.Deregistered)
-				amfUe.Remove()
+				amfUe.RunSerialized(func() {
+					if amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Current() != context.DeregistrationInitiated {
+						amfUe.GmmLog.Infof("T3522 abort for accessType[Non3GPP] is stale (state is now %v); skipping removal",
+							amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Current())
+						return
+					}
+					amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Set(context.Deregistered)
+					amfUe.Remove()
+				})
 			default:
 				amfUe.GmmLog.Warnln("UE accessType[3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType__3_GPP_ACCESS].Set(context.Deregistered)
 				amfUe.GmmLog.Warnln("UE accessType[Non3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType_NON_3_GPP_ACCESS].Set(context.Deregistered)
-				amfUe.Remove()
+				amfUe.RunSerialized(func() {
+					threeGppDeregistering := amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Current() == context.DeregistrationInitiated
+					non3GppDeregistering := amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Current() == context.DeregistrationInitiated
+					if !threeGppDeregistering && !non3GppDeregistering {
+						amfUe.GmmLog.Infoln("T3522 abort for both access types is stale; skipping removal")
+						return
+					}
+					amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Set(context.Deregistered)
+					amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Set(context.Deregistered)
+					amfUe.Remove()
+				})
 			}
 		})
 	}
 }
 
 func SendDeregistrationAccept(ue *context.RanUe) {
-	ue.AmfUe.GmmLog.Infoln("send Deregistration Accept")
+	if ue == nil {
+		logger.GmmLog.Error("RanUe is nil")
+		return
+	}
+	amfUe := ue.AmfUe
+	if amfUe == nil {
+		logger.GmmLog.Error("AmfUe is nil")
+		return
+	}
+	amfUe.GmmLog.Infoln("send Deregistration Accept")
 
 	nasMsg, err := BuildDeregistrationAccept()
 	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
+		amfUe.GmmLog.Errorln(err.Error())
 		return
 	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
@@ -291,29 +426,31 @@ func SendRegistrationAccept(
 		return
 	}
 
-	if ue.RanUe[anType] == nil {
+	ranUe := ue.GetRanUe(anType)
+	if ranUe == nil {
 		ue.GmmLog.Errorln("Error in sending RegistrationAccept")
 		return
 	}
 
-	if ue.RanUe[anType].UeContextRequest {
+	if ranUe.UeContextRequest {
 		ngap_message.SendInitialContextSetupRequest(ue, anType, nasMsg, pduSessionResourceSetupList, nil, nil, nil)
 	} else {
-		ngap_message.SendDownlinkNasTransport(ue.RanUe[models.AccessType__3_GPP_ACCESS], nasMsg, nil)
+		ngap_message.SendDownlinkNasTransport(ue.GetRanUe(models.ACCESSTYPE__3_GPP_ACCESS), nasMsg, nil)
 	}
 
 	if context.AMF_Self().T3550Cfg.Enable {
 		cfg := context.AMF_Self().T3550Cfg
 		ue.T3550 = context.NewTimer(cfg.ExpireTime, cfg.MaxRetryTimes, func(expireTimes int32) {
-			if ue.RanUe[anType] == nil {
+			ranUe := ue.GetRanUe(anType)
+			if ranUe == nil {
 				ue.GmmLog.Warnln("[NAS] UE Context released, abort retransmission of Registration Accept")
 				ue.T3550 = nil
 			} else {
-				if ue.RanUe[anType].UeContextRequest && !ue.RanUe[anType].RecvdInitialContextSetupResponse {
+				if ranUe.UeContextRequest && !ranUe.RecvdInitialContextSetupResponse {
 					ngap_message.SendInitialContextSetupRequest(ue, anType, nasMsg, pduSessionResourceSetupList, nil, nil, nil)
 				} else {
 					ue.GmmLog.Warnf("T3550 expires, retransmit Registration Accept (retry: %d)", expireTimes)
-					ngap_message.SendDownlinkNasTransport(ue.RanUe[anType], nasMsg, nil)
+					ngap_message.SendDownlinkNasTransport(ranUe, nasMsg, nil)
 				}
 			}
 		}, func() {
@@ -324,15 +461,4 @@ func SendRegistrationAccept(
 			ue.ClearRegistrationRequestData(anType)
 		})
 	}
-}
-
-func SendStatus5GMM(ue *context.RanUe, cause uint8) {
-	ue.AmfUe.GmmLog.Infoln("send Status 5GMM")
-
-	nasMsg, err := BuildStatus5GMM(cause)
-	if err != nil {
-		ue.AmfUe.GmmLog.Errorln(err.Error())
-		return
-	}
-	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/factory"
 	"github.com/omec-project/amf/logger"
@@ -15,13 +16,60 @@ import (
 	"github.com/omec-project/amf/util"
 )
 
+func waitForConnData(t *testing.T, conn *ngaputil.TestConn, timeout time.Duration) []byte {
+	t.Helper()
+	timeoutTimer := time.NewTimer(timeout)
+	defer timeoutTimer.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		data := conn.Snapshot()
+		if len(data) > 0 {
+			return data
+		}
+
+		select {
+		case <-timeoutTimer.C:
+			t.Fatal("timed out waiting for NGAP response")
+		case <-ticker.C:
+		}
+	}
+}
+
 func init() {
 	// Initializing AMF Context from config.
-	testAmfConfig := "../amfTest/amfcfg.yaml"
+	testAmfConfig := "../util/testdata/amfcfg.yaml"
 	if err := factory.InitConfigFactory(testAmfConfig); err != nil {
 		logger.NgapLog.Fatalln("failed to initialize Factory Config")
 	}
-	util.InitAmfContext(context.AMF_Self())
+	self := context.AMF_Self()
+	util.InitAmfContext(self)
+	self.ServedGuamiList = []models.Guami{
+		{
+			PlmnId: models.PlmnIdNid{Mcc: "208", Mnc: "93"},
+			AmfId:  "cafe00",
+		},
+	}
+	self.SupportTaiLists = []models.Tai{
+		{
+			PlmnId: models.PlmnId{Mcc: "208", Mnc: "93"},
+			Tac:    "1",
+		},
+	}
+	self.PlmnSupportList = []models.PlmnSnssai{
+		{
+			PlmnId: models.PlmnId{Mcc: "208", Mnc: "93"},
+			SNssaiList: []models.Snssai{
+				{
+					Sst: 1, Sd: new("010203"),
+				},
+				{
+					Sst: 1, Sd: new("112233"),
+				},
+			},
+		},
+	}
 }
 
 // TestHandleNGSetupRequest validates package ngap's handling for NGSetupRequest
@@ -55,23 +103,19 @@ func TestHandleNGSetupRequest(t *testing.T) {
 
 	conn := &ngaputil.TestConn{}
 	for _, test := range testTable {
+		conn.Reset()
 		testNGSetupReq, err := ngaputil.GetNGSetupRequest(test.gnbId, test.bitLength, test.gnbName, test.tac)
 		if err != nil {
 			t.Log("Failed to to create NGSetupRequest")
 			return
 		}
 		ngap.Dispatch(conn, testNGSetupReq)
-		time.Sleep(2 * time.Second)
-		// conn.data holds the NGAP response message
-		if len(conn.Data) == 0 {
-			t.Error("Unexpected message drop")
-			return
-		}
+		response := waitForConnData(t, conn, 2*time.Second)
 
 		// The first byte of the NGAPPDU indicates the type of NGAP Message
-		if conn.Data[0] != test.want {
+		if response[0] != test.want {
 			t.Error("Test case", test.testId, "failed.  Want:",
-				ngaputil.MessageTypeMap[test.want], ",  Got:", ngaputil.MessageTypeMap[conn.Data[0]])
+				ngaputil.MessageTypeMap[test.want], ",  Got:", ngaputil.MessageTypeMap[response[0]])
 		}
 	}
 }

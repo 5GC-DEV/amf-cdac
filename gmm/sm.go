@@ -8,12 +8,13 @@
 package gmm
 
 import (
+	ctxt "context"
 	"fmt"
 
-	"github.com/5GC-DEV/nas-cdac"
-	"github.com/5GC-DEV/nas-cdac/nasMessage"
-	"github.com/5GC-DEV/nas-cdac/security"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/nas-cdac/v2"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/nas-cdac/v2/security"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/fsm"
 	"github.com/omec-project/amf/context"
 	gmm_message "github.com/omec-project/amf/gmm/message"
@@ -21,7 +22,7 @@ import (
 	"github.com/omec-project/amf/util"
 )
 
-func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
+func DeRegistered(ctx ctxt.Context, state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	switch event {
 	case fsm.EntryEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
@@ -41,10 +42,10 @@ func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		amfUe.GmmLog.Debugln("GmmMessageEvent at GMM State[DeRegistered]")
 		switch gmmMessage.GetMessageType() {
 		case nas.MsgTypeRegistrationRequest:
-			if err := HandleRegistrationRequest(amfUe, accessType, procedureCode, gmmMessage.RegistrationRequest); err != nil {
+			if err := HandleRegistrationRequest(ctx, amfUe, accessType, procedureCode, gmmMessage.RegistrationRequest); err != nil {
 				logger.GmmLog.Errorln(err)
 			} else {
-				if err := GmmFSM.SendEvent(state, StartAuthEvent, fsm.ArgsType{
+				if err := GmmFSM.SendEvent(ctx, state, StartAuthEvent, fsm.ArgsType{
 					ArgAmfUe:         amfUe,
 					ArgAccessType:    accessType,
 					ArgProcedureCode: procedureCode,
@@ -53,7 +54,7 @@ func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				}
 			}
 		case nas.MsgTypeServiceRequest:
-			if err := HandleServiceRequest(amfUe, accessType, gmmMessage.ServiceRequest); err != nil {
+			if err := HandleServiceRequest(ctx, amfUe, accessType, gmmMessage.ServiceRequest); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		default:
@@ -63,7 +64,7 @@ func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case NwInitiatedDeregistrationEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
-		if err := NetworkInitiatedDeregistrationProcedure(amfUe, accessType); err != nil {
+		if err := NetworkInitiatedDeregistrationProcedure(ctx, amfUe, accessType); err != nil {
 			logger.GmmLog.Errorln(err)
 		}
 	case StartAuthEvent:
@@ -75,7 +76,7 @@ func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	}
 }
 
-func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
+func Registered(ctx ctxt.Context, state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	switch event {
 	case fsm.EntryEvent:
 		// clear stored registration request data for this registration
@@ -95,10 +96,10 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		switch gmmMessage.GetMessageType() {
 		// Mobility Registration update / Periodic Registration update
 		case nas.MsgTypeRegistrationRequest:
-			if err := HandleRegistrationRequest(amfUe, accessType, procedureCode, gmmMessage.RegistrationRequest); err != nil {
+			if err := HandleRegistrationRequest(ctx, amfUe, accessType, procedureCode, gmmMessage.RegistrationRequest); err != nil {
 				logger.GmmLog.Errorln(err)
 			} else {
-				if err := GmmFSM.SendEvent(state, StartAuthEvent, fsm.ArgsType{
+				if err := GmmFSM.SendEvent(ctx, state, StartAuthEvent, fsm.ArgsType{
 					ArgAmfUe:         amfUe,
 					ArgAccessType:    accessType,
 					ArgProcedureCode: procedureCode,
@@ -107,7 +108,7 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				}
 			}
 		case nas.MsgTypeULNASTransport:
-			if err := HandleULNASTransport(amfUe, accessType, gmmMessage.ULNASTransport); err != nil {
+			if err := HandleULNASTransport(ctx, amfUe, accessType, gmmMessage.ULNASTransport); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeConfigurationUpdateComplete:
@@ -115,7 +116,7 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeServiceRequest:
-			if err := HandleServiceRequest(amfUe, accessType, gmmMessage.ServiceRequest); err != nil {
+			if err := HandleServiceRequest(ctx, amfUe, accessType, gmmMessage.ServiceRequest); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeNotificationResponse:
@@ -123,7 +124,7 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeDeregistrationRequestUEOriginatingDeregistration:
-			if err := GmmFSM.SendEvent(state, InitDeregistrationEvent, fsm.ArgsType{
+			if err := GmmFSM.SendEvent(ctx, state, InitDeregistrationEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 				ArgNASMessage: gmmMessage,
@@ -145,7 +146,7 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case NwInitiatedDeregistrationEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
-		if err := NetworkInitiatedDeregistrationProcedure(amfUe, accessType); err != nil {
+		if err := NetworkInitiatedDeregistrationProcedure(ctx, amfUe, accessType); err != nil {
 			logger.GmmLog.Errorln(err)
 		}
 	/*TODO */
@@ -158,7 +159,7 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	}
 }
 
-func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
+func Authentication(ctx ctxt.Context, state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	var amfUe *context.AmfUe
 	switch event {
 	case fsm.EntryEvent:
@@ -173,17 +174,22 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		accessType := args[ArgAccessType].(models.AccessType)
 		amfUe.GmmLog.Debugln("authRestartEvent at GMM State[Authentication]")
 
-		pass, err := AuthenticationProcedure(amfUe, accessType)
+		pass, err := AuthenticationProcedure(ctx, amfUe, accessType)
 		if err != nil {
-			if err := GmmFSM.SendEvent(state, AuthErrorEvent, fsm.ArgsType{
+			if err := GmmFSM.SendEvent(ctx, state, AuthErrorEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			}); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
+			// AuthErrorEvent transitions straight to Deregistered, whose entry does not publish -- a
+			// re-authentication with an already-resolved SUPI (Add already sent) needs the Del here.
+			if amfUe.State[accessType].Current() == context.Deregistered {
+				amfUe.PublishUeCtxtInfo()
+			}
 		}
 		if pass {
-			if err := GmmFSM.SendEvent(state, AuthSuccessEvent, fsm.ArgsType{
+			if err := GmmFSM.SendEvent(ctx, state, AuthSuccessEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			}); err != nil {
@@ -201,18 +207,32 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			if err := HandleIdentityResponse(amfUe, gmmMessage.IdentityResponse); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
-			err := GmmFSM.SendEvent(state, AuthRestartEvent, fsm.ArgsType{ArgAmfUe: amfUe, ArgAccessType: accessType})
+			err := GmmFSM.SendEvent(ctx, state, AuthRestartEvent, fsm.ArgsType{ArgAmfUe: amfUe, ArgAccessType: accessType})
 			if err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeAuthenticationResponse:
-			if err := HandleAuthenticationResponse(amfUe, accessType, gmmMessage.AuthenticationResponse); err != nil {
+			// HandleAuthenticationResponse already publishes the Add on first SUPI resolution and
+			// drives the SecurityMode entry (which publishes its own Mod) on success; a trailing,
+			// unconditional publish here would duplicate that Add if the transition failed and
+			// state stayed Authentication with the SUPI now set. But on auth failure the FSM moves
+			// to Deregistered, whose entry doesn't publish -- so a UE with an already-resolved SUPI
+			// (e.g. re-authentication) needs the Del published here; the unresolved-SUPI guard in
+			// PublishUeCtxtInfo suppresses a spurious Del for a UE that never got a SUPI.
+			if err := HandleAuthenticationResponse(ctx, amfUe, accessType, gmmMessage.AuthenticationResponse); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
-			amfUe.PublishUeCtxtInfo()
+			if amfUe.State[accessType].Current() == context.Deregistered {
+				amfUe.PublishUeCtxtInfo()
+			}
 		case nas.MsgTypeAuthenticationFailure:
-			if err := HandleAuthenticationFailure(amfUe, accessType, gmmMessage.AuthenticationFailure); err != nil {
+			if err := HandleAuthenticationFailure(ctx, amfUe, accessType, gmmMessage.AuthenticationFailure); err != nil {
 				logger.GmmLog.Errorln(err)
+			}
+			// Some failure causes send AuthFailEvent straight to Deregistered, whose entry does not
+			// publish -- a re-authentication with an already-resolved SUPI needs the Del here.
+			if amfUe.State[accessType].Current() == context.Deregistered {
+				amfUe.PublishUeCtxtInfo()
 			}
 		case nas.MsgTypeStatus5GMM:
 			if err := HandleStatus5GMM(amfUe, accessType, gmmMessage.Status5GMM); err != nil {
@@ -222,7 +242,7 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			logger.GmmLog.Warnf("UE state mismatch: receieve gmm message[message type 0x%0x] at %s state",
 				gmmMessage.GetMessageType(), state.Current())
 			// called SendEvent() to move to deregistered state if state mismatch occurs
-			err := GmmFSM.SendEvent(state, AuthFailEvent, fsm.ArgsType{
+			err := GmmFSM.SendEvent(ctx, state, AuthFailEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			})
@@ -247,7 +267,7 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case NwInitiatedDeregistrationEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
-		if err := NetworkInitiatedDeregistrationProcedure(amfUe, accessType); err != nil {
+		if err := NetworkInitiatedDeregistrationProcedure(ctx, amfUe, accessType); err != nil {
 			logger.GmmLog.Errorln(err)
 		}
 	case fsm.ExitEvent:
@@ -261,21 +281,21 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	}
 }
 
-func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
+func SecurityMode(ctx ctxt.Context, state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	switch event {
 	case fsm.EntryEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
 		// set log information
-		amfUe.NASLog = amfUe.NASLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.Supi))
-		amfUe.TxLog = amfUe.NASLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.Supi))
-		amfUe.GmmLog = amfUe.GmmLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.Supi))
-		amfUe.ProducerLog = logger.ProducerLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.Supi))
+		amfUe.NASLog = amfUe.NASLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.GetSupi()))
+		amfUe.TxLog = amfUe.TxLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.GetSupi()))
+		amfUe.GmmLog = amfUe.GmmLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.GetSupi()))
+		amfUe.ProducerLog = logger.ProducerLog.With(logger.FieldSupi, fmt.Sprintf("SUPI:%s", amfUe.GetSupi()))
 		amfUe.PublishUeCtxtInfo()
 		amfUe.GmmLog.Debugln("EntryEvent at GMM State[SecurityMode]")
 		if amfUe.SecurityContextIsValid() {
 			amfUe.GmmLog.Debugln("UE has a valid security context - skip security mode control procedure")
-			if err := GmmFSM.SendEvent(state, SecurityModeSuccessEvent, fsm.ArgsType{
+			if err := GmmFSM.SendEvent(ctx, state, SecurityModeSuccessEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 				ArgNASMessage: amfUe.RegistrationRequest,
@@ -291,7 +311,7 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			// Generate KnasEnc, KnasInt
 			amfUe.DerivateAlgKey()
 			if amfUe.CipheringAlg == security.AlgCiphering128NEA0 && amfUe.IntegrityAlg == security.AlgIntegrity128NIA0 {
-				err := GmmFSM.SendEvent(state, SecuritySkipEvent, fsm.ArgsType{
+				err := GmmFSM.SendEvent(ctx, state, SecuritySkipEvent, fsm.ArgsType{
 					ArgAmfUe:      amfUe,
 					ArgAccessType: accessType,
 					ArgNASMessage: amfUe.RegistrationRequest,
@@ -300,7 +320,7 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 					logger.GmmLog.Errorln(err)
 				}
 			} else {
-				gmm_message.SendSecurityModeCommand(amfUe.RanUe[accessType], eapSuccess, eapMessage)
+				gmm_message.SendSecurityModeCommand(amfUe.GetRanUe(accessType), accessType, eapSuccess, eapMessage)
 			}
 		}
 	case GmmMessageEvent:
@@ -311,14 +331,14 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		amfUe.GmmLog.Debugln("GmmMessageEvent to GMM State[SecurityMode]")
 		switch gmmMessage.GetMessageType() {
 		case nas.MsgTypeSecurityModeComplete:
-			if err := HandleSecurityModeComplete(amfUe, accessType, procedureCode, gmmMessage.SecurityModeComplete); err != nil {
+			if err := HandleSecurityModeComplete(ctx, amfUe, accessType, procedureCode, gmmMessage.SecurityModeComplete); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeSecurityModeReject:
 			if err := HandleSecurityModeReject(amfUe, accessType, gmmMessage.SecurityModeReject); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
-			err := GmmFSM.SendEvent(state, SecurityModeFailEvent, fsm.ArgsType{
+			err := GmmFSM.SendEvent(ctx, state, SecurityModeFailEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			})
@@ -327,7 +347,7 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			}
 		case nas.MsgTypeRegistrationRequest:
 			// Sending AbortEvent to ongoing procedure
-			err := GmmFSM.SendEvent(state, SecurityModeAbortEvent, fsm.ArgsType{
+			err := GmmFSM.SendEvent(ctx, state, SecurityModeAbortEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			})
@@ -335,7 +355,7 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 
-			err = GmmFSM.SendEvent(state, GmmMessageEvent, fsm.ArgsType{
+			err = GmmFSM.SendEvent(ctx, state, GmmMessageEvent, fsm.ArgsType{
 				ArgAmfUe:         amfUe,
 				ArgAccessType:    accessType,
 				ArgNASMessage:    gmmMessage,
@@ -353,7 +373,7 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			amfUe.GmmLog.Warnf("state mismatch: receieve gmm message[message type 0x%0x] at %s state",
 				gmmMessage.GetMessageType(), state.Current())
 			// called SendEvent() to move to deregistered state if state mismatch occurs
-			err := GmmFSM.SendEvent(state, SecurityModeFailEvent, fsm.ArgsType{
+			err := GmmFSM.SendEvent(ctx, state, SecurityModeFailEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			})
@@ -366,25 +386,38 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case SecurityModeAbortEvent:
 		logger.GmmLog.Debugln(event)
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
+		accessType := args[ArgAccessType].(models.AccessType)
 		// stopping security mode command timer
 		amfUe.SecurityContextAvailable = false
 		if amfUe.T3560 != nil {
 			amfUe.T3560.Stop()
 			amfUe.T3560 = nil
 		}
+		// SecurityModeAbortEvent always transitions SecurityMode -> Deregistered (see gmm/init.go), and
+		// Deregistered's own EntryEvent never publishes; without this, the Add published on SUPI
+		// resolution never gets a matching Del.
+		amfUe.State[accessType].Set(context.Deregistered)
+		amfUe.PublishUeCtxtInfo()
 	case NwInitiatedDeregistrationEvent:
 		logger.GmmLog.Debugln(event)
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
 		amfUe.T3560.Stop()
 		amfUe.T3560 = nil
-		if err := NetworkInitiatedDeregistrationProcedure(amfUe, accessType); err != nil {
+		if err := NetworkInitiatedDeregistrationProcedure(ctx, amfUe, accessType); err != nil {
 			logger.GmmLog.Errorln(err)
 		}
 	case SecurityModeSuccessEvent:
 		logger.GmmLog.Debugln(event)
 	case SecurityModeFailEvent:
 		logger.GmmLog.Debugln(event)
+		amfUe := args[ArgAmfUe].(*context.AmfUe)
+		accessType := args[ArgAccessType].(models.AccessType)
+		// SecurityModeFailEvent always transitions SecurityMode -> Deregistered (see gmm/init.go), and
+		// Deregistered's own EntryEvent never publishes; without this, the Add published on SUPI
+		// resolution never gets a matching Del.
+		amfUe.State[accessType].Set(context.Deregistered)
+		amfUe.PublishUeCtxtInfo()
 	case fsm.ExitEvent:
 		logger.GmmLog.Debugln(event)
 		return
@@ -393,7 +426,7 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	}
 }
 
-func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
+func ContextSetup(ctx ctxt.Context, state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	switch event {
 	case fsm.EntryEvent:
 		amfUe, ok := args[ArgAmfUe].(*context.AmfUe)
@@ -412,20 +445,20 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		switch message := gmmMessage.(type) {
 		case *nasMessage.RegistrationRequest:
 			amfUe.RegistrationRequest = message
-			switch amfUe.RegistrationType5GS {
+			switch amfUe.GetRegistrationType5GS() {
 			case nasMessage.RegistrationType5GSInitialRegistration:
-				if err := HandleInitialRegistration(amfUe, accessType); err != nil {
+				if err := HandleInitialRegistration(ctx, amfUe, accessType); err != nil {
 					logger.GmmLog.Errorln(err)
 				}
 			case nasMessage.RegistrationType5GSMobilityRegistrationUpdating:
 				fallthrough
 			case nasMessage.RegistrationType5GSPeriodicRegistrationUpdating:
-				if err := HandleMobilityAndPeriodicRegistrationUpdating(amfUe, accessType); err != nil {
+				if err := HandleMobilityAndPeriodicRegistrationUpdating(ctx, amfUe, accessType); err != nil {
 					logger.GmmLog.Errorln(err)
 				}
 			}
 		case *nasMessage.ServiceRequest:
-			if err := HandleServiceRequest(amfUe, accessType, message); err != nil {
+			if err := HandleServiceRequest(ctx, amfUe, accessType, message); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		default:
@@ -454,11 +487,11 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			if err := HandleIdentityResponse(amfUe, gmmMessage.IdentityResponse); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
-			switch amfUe.RegistrationType5GS {
+			switch amfUe.GetRegistrationType5GS() {
 			case nasMessage.RegistrationType5GSInitialRegistration:
-				if err := HandleInitialRegistration(amfUe, accessType); err != nil {
+				if err := HandleInitialRegistration(ctx, amfUe, accessType); err != nil {
 					logger.GmmLog.Errorln(err)
-					err = GmmFSM.SendEvent(state, ContextSetupFailEvent, fsm.ArgsType{
+					err = GmmFSM.SendEvent(ctx, state, ContextSetupFailEvent, fsm.ArgsType{
 						ArgAmfUe:      amfUe,
 						ArgAccessType: accessType,
 					})
@@ -469,9 +502,9 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			case nasMessage.RegistrationType5GSMobilityRegistrationUpdating:
 				fallthrough
 			case nasMessage.RegistrationType5GSPeriodicRegistrationUpdating:
-				if err := HandleMobilityAndPeriodicRegistrationUpdating(amfUe, accessType); err != nil {
+				if err := HandleMobilityAndPeriodicRegistrationUpdating(ctx, amfUe, accessType); err != nil {
 					logger.GmmLog.Errorln(err)
-					err = GmmFSM.SendEvent(state, ContextSetupFailEvent, fsm.ArgsType{
+					err = GmmFSM.SendEvent(ctx, state, ContextSetupFailEvent, fsm.ArgsType{
 						ArgAmfUe:      amfUe,
 						ArgAccessType: accessType,
 					})
@@ -481,7 +514,7 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				}
 			}
 		case nas.MsgTypeRegistrationComplete:
-			if err := HandleRegistrationComplete(amfUe, accessType, gmmMessage.RegistrationComplete); err != nil {
+			if err := HandleRegistrationComplete(ctx, amfUe, accessType, gmmMessage.RegistrationComplete); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case nas.MsgTypeStatus5GMM:
@@ -495,7 +528,7 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			if msgType == nas.MsgTypeRegistrationRequest {
 				amfUe.Skipentryevent = true
 				// called SendEvent() to move to deregistered state if state mismatch occurs
-				err := GmmFSM.SendEvent(state, ContextSetupFailEvent, fsm.ArgsType{
+				err := GmmFSM.SendEvent(ctx, state, ContextSetupFailEvent, fsm.ArgsType{
 					ArgAmfUe:      amfUe,
 					ArgAccessType: accessType,
 				})
@@ -504,7 +537,7 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				} else {
 					amfUe.GmmLog.Debug("amfue state after transition: ", amfUe.State[accessType])
 					amfUe.GmmLog.Info("state reset to Deregistered")
-					err := GmmFSM.SendEvent(state, GmmMessageEvent, fsm.ArgsType{
+					err := GmmFSM.SendEvent(ctx, state, GmmMessageEvent, fsm.ArgsType{
 						ArgAmfUe:         amfUe,
 						ArgAccessType:    accessType,
 						ArgNASMessage:    gmmMessage,
@@ -533,11 +566,26 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		amfUe.T3550.Stop()
 		amfUe.T3550 = nil
 		amfUe.State[accessType].Set(context.Registered)
-		if err := NetworkInitiatedDeregistrationProcedure(amfUe, accessType); err != nil {
+		if err := NetworkInitiatedDeregistrationProcedure(ctx, amfUe, accessType); err != nil {
 			logger.GmmLog.Errorln(err)
 		}
 	case ContextSetupFailEvent:
 		logger.GmmLog.Debugln(event)
+		amfUe, ok := args[ArgAmfUe].(*context.AmfUe)
+		if !ok {
+			logger.GmmLog.Errorln("invalid type assertion for ArgAmfUe")
+			return
+		}
+		accessType, ok := args[ArgAccessType].(models.AccessType)
+		if !ok {
+			logger.GmmLog.Errorln("invalid type assertion for ArgAccessType")
+			return
+		}
+		// ContextSetupFailEvent always transitions ContextSetup -> Deregistered (see gmm/init.go), and
+		// Deregistered's own EntryEvent never publishes; without this, the Add published on SUPI
+		// resolution never gets a matching Del.
+		amfUe.State[accessType].Set(context.Deregistered)
+		amfUe.PublishUeCtxtInfo()
 	case fsm.ExitEvent:
 		logger.GmmLog.Debugln(event)
 	default:
@@ -545,16 +593,16 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	}
 }
 
-func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
+func DeregisteredInitiated(ctx ctxt.Context, state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	switch event {
 	case fsm.EntryEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
+		accessType := args[ArgAccessType].(models.AccessType)
 		if args[ArgNASMessage] != nil {
 			gmmMessage := args[ArgNASMessage].(*nas.GmmMessage)
 			if gmmMessage != nil {
-				accessType := args[ArgAccessType].(models.AccessType)
 				amfUe.GmmLog.Debugln("EntryEvent at GMM State[DeregisteredInitiated]")
-				if err := HandleDeregistrationRequest(amfUe, accessType,
+				if err := HandleDeregistrationRequest(ctx, amfUe, accessType,
 					gmmMessage.DeregistrationRequestUEOriginatingDeregistration); err != nil {
 					logger.GmmLog.Errorln(err)
 				}
@@ -568,7 +616,7 @@ func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsT
 		amfUe.GmmLog.Debugln("GmmMessageEvent at GMM State[DeregisteredInitiated]")
 		switch gmmMessage.GetMessageType() {
 		case nas.MsgTypeDeregistrationAcceptUETerminatedDeregistration:
-			if err := HandleDeregistrationAccept(amfUe, accessType,
+			if err := HandleDeregistrationAccept(ctx, amfUe, accessType,
 				gmmMessage.DeregistrationAcceptUETerminatedDeregistration); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
@@ -576,7 +624,7 @@ func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsT
 			amfUe.GmmLog.Warnf("state mismatch: receieve gmm message[message type 0x%0x] at %s state",
 				gmmMessage.GetMessageType(), state.Current())
 			// called SendEvent() to move to deregistered state if state mismatch occurs
-			err := GmmFSM.SendEvent(state, DeregistrationAcceptEvent, fsm.ArgsType{
+			err := GmmFSM.SendEvent(ctx, state, DeregistrationAcceptEvent, fsm.ArgsType{
 				ArgAmfUe:      amfUe,
 				ArgAccessType: accessType,
 			})
@@ -603,14 +651,14 @@ func SetDeregisteredState(amfUe *context.AmfUe, anType uint8) {
 	switch anType {
 	case nasMessage.AccessType3GPP:
 		amfUe.GmmLog.Warnln("UE accessType[3GPP] transfer to Deregistered state")
-		amfUe.State[models.AccessType__3_GPP_ACCESS].Set(context.Deregistered)
+		amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Set(context.Deregistered)
 	case nasMessage.AccessTypeNon3GPP:
 		amfUe.GmmLog.Warnln("UE accessType[Non3GPP] transfer to Deregistered state")
-		amfUe.State[models.AccessType_NON_3_GPP_ACCESS].Set(context.Deregistered)
+		amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Set(context.Deregistered)
 	default:
 		amfUe.GmmLog.Warnln("UE accessType[3GPP] transfer to Deregistered state")
-		amfUe.State[models.AccessType__3_GPP_ACCESS].Set(context.Deregistered)
+		amfUe.State[models.ACCESSTYPE__3_GPP_ACCESS].Set(context.Deregistered)
 		amfUe.GmmLog.Warnln("UE accessType[Non3GPP] transfer to Deregistered state")
-		amfUe.State[models.AccessType_NON_3_GPP_ACCESS].Set(context.Deregistered)
+		amfUe.State[models.ACCESSTYPE_NON_3_GPP_ACCESS].Set(context.Deregistered)
 	}
 }

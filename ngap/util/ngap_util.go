@@ -7,11 +7,12 @@ package util
 
 import (
 	"net"
+	"sync"
 	"time"
 
-	"github.com/5GC-DEV/ngap-cdac"
-	"github.com/5GC-DEV/ngap-cdac/ngapType"
-	"github.com/omec-project/aper"
+	"github.com/5GC-DEV/ngap-cdac/v2"
+	"github.com/5GC-DEV/ngap-cdac/v2/aper"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
 )
 
 // ASN.1 Basic-PER encoded values
@@ -30,6 +31,7 @@ var MessageTypeMap = map[byte]string{
 // Mock Connection struct. Implements the net.Conn interface
 type TestConn struct {
 	Data []byte
+	mu   sync.RWMutex
 }
 
 type TestConnAddr struct{}
@@ -40,8 +42,22 @@ func (tca TestConnAddr) String() (a string)  { return }
 // Write method of the mocked testConn struct will be invoked as a part of the
 // unit test framework
 func (tc *TestConn) Write(b []byte) (n int, err error) {
-	tc.Data = b
-	return
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	tc.Data = append(tc.Data[:0], b...)
+	return len(b), nil
+}
+
+func (tc *TestConn) Snapshot() []byte {
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+	return append([]byte(nil), tc.Data...)
+}
+
+func (tc *TestConn) Reset() {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	tc.Data = nil
 }
 
 func (tc *TestConn) Close() (e error) { return }
@@ -58,15 +74,15 @@ func (tc *TestConn) SetWriteDeadline(t time.Time) (e error) { return }
 func GetNGSetupRequest(gnbId []byte, bitlength uint64, name, tac string) ([]byte, error) {
 	message := BuildNGSetupRequest()
 	// GlobalRANNodeID
-	ie := message.InitiatingMessage.Value.NGSetupRequest.ProtocolIEs.List[0]
+	ie := message.InitiatingMessage.Value.NGSetup.ProtocolIEs.List[0]
 	gnbID := ie.Value.GlobalRANNodeID.GlobalGNBID.GNBID.GNBID
 	gnbID.Bytes = gnbId
 	gnbID.BitLength = bitlength
 	// RANNodeName
-	ie = message.InitiatingMessage.Value.NGSetupRequest.ProtocolIEs.List[1]
+	ie = message.InitiatingMessage.Value.NGSetup.ProtocolIEs.List[1]
 	ie.Value.RANNodeName.Value = name
 
-	ie = message.InitiatingMessage.Value.NGSetupRequest.ProtocolIEs.List[2]
+	ie = message.InitiatingMessage.Value.NGSetup.ProtocolIEs.List[2]
 	ie.Value.SupportedTAList.List[0].TAC.Value = aper.OctetString(tac)
 
 	return ngap.Encoder(message)
@@ -82,10 +98,10 @@ func BuildNGSetupRequest() (pdu ngapType.NGAPPDU) {
 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodeNGSetup
 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
 
-	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentNGSetupRequest
-	initiatingMessage.Value.NGSetupRequest = new(ngapType.NGSetupRequest)
+	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentNGSetup
+	initiatingMessage.Value.NGSetup = new(ngapType.NGSetupRequest)
 
-	nGSetupRequest := initiatingMessage.Value.NGSetupRequest
+	nGSetupRequest := initiatingMessage.Value.NGSetup
 	nGSetupRequestIEs := &nGSetupRequest.ProtocolIEs
 
 	// GlobalRANNodeID

@@ -10,25 +10,24 @@ import (
 	"reflect"
 	"strconv"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
-	"github.com/mohae/deepcopy"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/amf/logger"
 )
 
 func CompareUserLocation(loc1 models.UserLocation, loc2 models.UserLocation) bool {
 	if loc1.EutraLocation != nil && loc2.EutraLocation != nil {
-		eutraloc1 := deepcopy.Copy(*loc1.EutraLocation).(models.EutraLocation)
-		eutraloc2 := deepcopy.Copy(*loc2.EutraLocation).(models.EutraLocation)
+		eutraloc1 := loc1.GetEutraLocation()
+		eutraloc2 := loc2.GetEutraLocation()
 		eutraloc1.UeLocationTimestamp = nil
 		eutraloc2.UeLocationTimestamp = nil
 		return reflect.DeepEqual(eutraloc1, eutraloc2)
 	}
-	if loc1.N3gaLocation != nil && loc2.N3gaLocation != nil {
+	if loc1.HasN3gaLocation() && loc2.HasN3gaLocation() {
 		return reflect.DeepEqual(loc1, loc2)
 	}
-	if loc1.NrLocation != nil && loc2.NrLocation != nil {
-		nrloc1 := deepcopy.Copy(*loc1.NrLocation).(models.NrLocation)
-		nrloc2 := deepcopy.Copy(*loc2.NrLocation).(models.NrLocation)
+	if loc1.HasNrLocation() && loc2.HasNrLocation() {
+		nrloc1 := loc1.GetNrLocation()
+		nrloc2 := loc2.GetNrLocation()
 		nrloc1.UeLocationTimestamp = nil
 		nrloc2.UeLocationTimestamp = nil
 		return reflect.DeepEqual(nrloc1, nrloc2)
@@ -63,17 +62,19 @@ func InSliceList(gnbslicelist [][]interface{}, amfslicelist [][]interface{}) boo
 	return false
 }
 
-// Function for converting hexstring to octalbytes
-func ConvertHexToOctalbytes(hexstring string) []byte {
-	if len(hexstring)%2 != 0 {
+func ConvertHexToOctalbytes(hexstring *string) []byte {
+	if hexstring == nil {
+		fmt.Println("hexstring is nil")
+		return nil
+	}
+	if len(*hexstring)%2 != 0 {
 		fmt.Println("hexstring should have an even length")
 		return nil
 	}
 
 	var sdlistgnb []byte
-	for i := 0; i < len(hexstring); i += 2 {
-		hexPair := hexstring[i : i+2]
-
+	for i := 0; i < len(*hexstring); i += 2 {
+		hexPair := (*hexstring)[i : i+2]
 		// Convert hex pair to an integer
 		intValue, err := strconv.ParseInt(hexPair, 16, 64)
 		if err != nil {
@@ -99,10 +100,10 @@ func ConvertHexToOctalbytes(hexstring string) []byte {
 }
 
 func IsTaiEqual(servedTai models.Tai, targetTai models.Tai) bool {
-	if servedTai.PlmnId == nil || servedTai.Tac == "" {
+	if servedTai.PlmnId.Mcc == "" || servedTai.PlmnId.Mnc == "" || servedTai.Tac == "" {
 		return false
 	}
-	if targetTai.PlmnId == nil || targetTai.Tac == "" {
+	if targetTai.PlmnId.Mcc == "" || targetTai.PlmnId.Mnc == "" || targetTai.Tac == "" {
 		return false
 	}
 	return servedTai.PlmnId.Mcc == targetTai.PlmnId.Mcc && servedTai.PlmnId.Mnc == targetTai.PlmnId.Mnc && servedTai.Tac == targetTai.Tac
@@ -133,7 +134,7 @@ func AttachSourceUeTargetUe(sourceUe, targetUe *RanUe) {
 		logger.ContextLog.Error("AmfUe is Nil")
 		return
 	}
-	targetUe.AmfUe = amfUe
+	targetUe.SetAmfUe(amfUe)
 	targetUe.SourceUe = sourceUe
 	sourceUe.TargetUe = targetUe
 }

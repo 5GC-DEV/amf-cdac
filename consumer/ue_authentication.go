@@ -14,135 +14,252 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/5GC-DEV/nas-cdac/nasType"
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Nausf_UEAuthentication"
-	"github.com/5GC-DEV/openapi-cdac/models"
-	"github.com/antihax/optional"
-	amf_context "github.com/omec-project/amf/context"
+	"github.com/5GC-DEV/nas-cdac/v2/nasType"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nausf_UEAuthentication"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	amfContext "github.com/omec-project/amf/context"
 	"github.com/omec-project/amf/logger"
+	"go.opentelemetry.io/otel/attribute"
 )
 
-func SendUEAuthenticationAuthenticateRequest(ue *amf_context.AmfUe,
-	resynchronizationInfo *models.ResynchronizationInfo,
-) (*models.UeAuthenticationCtx, *models.ProblemDetails, error) {
-	configuration := Nausf_UEAuthentication.NewConfiguration()
-	configuration.SetBasePath(ue.AusfUri)
-
-	client := Nausf_UEAuthentication.NewAPIClient(configuration)
-
-	amfSelf := amf_context.AMF_Self()
-	servedGuami := amfSelf.ServedGuamiList[0]
-	var plmnId *models.PlmnId
-	// take ServingNetwork plmn from UserLocation.Tai if received
-	if ue.Tai.PlmnId != nil {
-		plmnId = ue.Tai.PlmnId
-	} else {
-		ue.GmmLog.Warnf("Tai is not received from Serving Network, Serving Plmn [Mcc: %v Mnc: %v] is taken from Guami List", servedGuami.PlmnId.Mcc, servedGuami.PlmnId.Mnc)
-		plmnId = servedGuami.PlmnId
+func servingNetworkPlmnID(ue *amfContext.AmfUe, servedGuami models.Guami) *models.PlmnIdNid {
+	if ue.Tai.PlmnId.GetMcc() != "" && ue.Tai.PlmnId.GetMnc() != "" {
+		return models.NewPlmnIdNid(ue.Tai.PlmnId.GetMcc(), ue.Tai.PlmnId.GetMnc())
 	}
 
-	var authInfo models.AuthenticationInfo
-	authInfo.SupiOrSuci = ue.Suci
-	if mnc, err := strconv.Atoi(plmnId.Mnc); err != nil {
-		return nil, nil, err
-	} else {
-		authInfo.ServingNetworkName = fmt.Sprintf("5G:mnc%03d.mcc%s.3gppnetwork.org", mnc, plmnId.Mcc)
-	}
-	if resynchronizationInfo != nil {
-		authInfo.ResynchronizationInfo = resynchronizationInfo
-	}
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
-	defer cancel()
+	ue.GmmLog.Warnf(
+		"Tai is not received from Serving Network, Serving Plmn is taken from Guami List: %+v",
+		servedGuami.GetPlmnId(),
+	)
 
-	ueAuthenticationCtx, httpResponse, err := client.DefaultApi.UeAuthenticationsPost(ctx, authInfo)
-	if err == nil {
-		return &ueAuthenticationCtx, nil, nil
-	} else if httpResponse != nil {
-		if httpResponse.Status != err.Error() {
-			return nil, nil, err
-		}
-		problem := err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		return nil, &problem, nil
-	} else {
-		return nil, nil, openapi.ReportError("server no response")
-	}
+	plmnId := servedGuami.GetPlmnId()
+	return &plmnId
 }
 
-func SendAuth5gAkaConfirmRequest(ue *amf_context.AmfUe, resStar string) (
-	*models.ConfirmationDataResponse, *models.ProblemDetails, error,
-) {
-	var ausfUri string
-	if confirmUri, err := url.Parse(ue.AuthenticationCtx.Links["link"].Href); err != nil {
-		return nil, nil, err
-	} else {
-		ausfUri = fmt.Sprintf("%s://%s", confirmUri.Scheme, confirmUri.Host)
+func SendUEAuthenticationAuthenticateRequest(ctx context.Context, ue *amfContext.AmfUe,
+	resynchronizationInfo *models.ResynchronizationInfo,
+) (*models.UEAuthenticationCtx, *models.ProblemDetails, error) {
+	configuration := Nausf_UEAuthentication.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ue.AusfUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
 	}
 
-	configuration := Nausf_UEAuthentication.NewConfiguration()
-	configuration.SetBasePath(ausfUri)
 	client := Nausf_UEAuthentication.NewAPIClient(configuration)
 
-	confirmData := &Nausf_UEAuthentication.UeAuthenticationsAuthCtxId5gAkaConfirmationPutParamOpts{
-		ConfirmationData: optional.NewInterface(models.ConfirmationData{
-			ResStar: resStar,
-		}),
+	amfSelf := amfContext.AMF_Self()
+	servedGuami := amfSelf.ServedGuamiList[0]
+	plmnId := servingNetworkPlmnID(ue, servedGuami)
+
+	mnc, err := strconv.Atoi(plmnId.GetMnc())
+	if err != nil {
+		return nil, nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	authInfo := models.NewAuthenticationInfo(ue.Suci, fmt.Sprintf("5G:mnc%03d.mcc%s.3gppnetwork.org", mnc, plmnId.GetMcc()))
+	if resynchronizationInfo != nil {
+		authInfo.SetResynchronizationInfo(*resynchronizationInfo)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	confirmResult, httpResponse, err := client.DefaultApi.UeAuthenticationsAuthCtxId5gAkaConfirmationPut(
-		ctx, ue.Suci, confirmData)
+	ctx, span := tracer.Start(ctx, "HTTP POST ausf/ue-authentications")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "POST"),
+		attribute.String("nf.target", "ausf"),
+		attribute.String("net.peer.name", ue.AusfUri),
+	)
+
+	apiUeAuthenticationsPostRequest := client.DefaultAPI.UeAuthenticationsPost(ctx)
+	apiUeAuthenticationsPostRequest = apiUeAuthenticationsPostRequest.AuthenticationInfo(*authInfo)
+	ueAuthenticationCtx, httpResponse, err := client.DefaultAPI.UeAuthenticationsPostExecute(apiUeAuthenticationsPostRequest)
+	if httpResponse != nil {
+		defer func() {
+			if closeErr := httpResponse.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SendUEAuthenticationAuthenticateRequest response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if err == nil {
-		return &confirmResult, nil, nil
+		return ueAuthenticationCtx, nil, nil
 	} else if httpResponse != nil {
-		if httpResponse.Status != err.Error() {
-			return nil, nil, err
-		}
-		switch httpResponse.StatusCode {
-		case 400, 500:
-			problem := err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
+		if problem, ok := openapi.ErrorModel[models.ProblemDetails](err); ok {
 			return nil, &problem, nil
 		}
-		return nil, nil, nil
+		return nil, nil, err
 	} else {
 		return nil, nil, openapi.ReportError("server no response")
 	}
 }
 
-func SendEapAuthConfirmRequest(ue *amf_context.AmfUe, eapMsg nasType.EAPMessage) (
-	response *models.EapSession, problemDetails *models.ProblemDetails, err1 error,
-) {
-	confirmUri, err := url.Parse(ue.AuthenticationCtx.Links["link"].Href)
-	if err != nil {
-		logger.ConsumerLog.Errorf("url Parse failed: %+v", err)
+// _links member names of the AUSF authentication responses (TS 29.509).
+const (
+	LinkKey5gAka      = "5g-aka"
+	LinkKeyEapSession = "eap-session"
+	linkKeyLegacy     = "link"
+)
+
+// confirmationHref returns the href of the _links member named by TS 29.509 (specKey), falling back to
+// the legacy "link" member sent by AUSFs that predate the spec-compliant names. A member is either a
+// single link or an array of links (models.LinksValueSchema); the first nonempty href is used. Members
+// without a usable href are skipped so that they do not shadow a usable one.
+func confirmationHref(links map[string]models.LinksValueSchema, specKey string) string {
+	for _, key := range []string{specKey, linkKeyLegacy} {
+		v, ok := links[key]
+		if !ok {
+			continue
+		}
+		if v.Link != nil && v.Link.GetHref() != "" {
+			return v.Link.GetHref()
+		}
+		if v.ArrayOfLink != nil {
+			for _, l := range *v.ArrayOfLink {
+				if l.GetHref() != "" {
+					return l.GetHref()
+				}
+			}
+		}
 	}
-	ausfUri := fmt.Sprintf("%s://%s", confirmUri.Scheme, confirmUri.Host)
+	return ""
+}
+
+// HasConfirmationHref reports whether links holds a usable confirmation href for specKey or the legacy name.
+func HasConfirmationHref(links map[string]models.LinksValueSchema, specKey string) bool {
+	return confirmationHref(links, specKey) != ""
+}
+
+// ausfRootUri returns the scheme and host of the AUSF confirmation href for specKey.
+func ausfRootUri(links map[string]models.LinksValueSchema, specKey string) (string, error) {
+	href := confirmationHref(links, specKey)
+	if href == "" {
+		return "", fmt.Errorf("no AUSF confirmation link in authentication context")
+	}
+	confirmUri, err := url.Parse(href)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s://%s", confirmUri.Scheme, confirmUri.Host), nil
+}
+
+func SendAuth5gAkaConfirmRequest(ctx context.Context, ue *amfContext.AmfUe, resStar string) (
+	*models.ConfirmationDataResponse, *models.ProblemDetails, error,
+) {
+	ausfUri, err := ausfRootUri(ue.AuthenticationCtx.Links, LinkKey5gAka)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	configuration := Nausf_UEAuthentication.NewConfiguration()
-	configuration.SetBasePath(ausfUri)
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ausfUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
 	client := Nausf_UEAuthentication.NewAPIClient(configuration)
 
-	eapSessionReq := &Nausf_UEAuthentication.EapAuthMethodParamOpts{
-		EapSession: optional.NewInterface(models.EapSession{
-			EapPayload: base64.StdEncoding.EncodeToString(eapMsg.GetEAPMessage()),
-		}),
-	}
-	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
+	confirmData := models.NewConfirmationDataWithDefaults()
+	confirmData.SetResStar(resStar)
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	eapSession, httpResponse, err := client.DefaultApi.EapAuthMethod(ctx, ue.Suci, eapSessionReq)
+	ctx, span := tracer.Start(ctx, "HTTP PUT ausf/ue-authentications/{authCtxId}/5g-aka-confirmation")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "PUT"),
+		attribute.String("nf.target", "ausf"),
+		attribute.String("net.peer.name", ausfUri),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	apiUeAuthenticationsAuthCtxId5gAkaConfirmationPutRequest := client.DefaultAPI.UeAuthenticationsAuthCtxId5gAkaConfirmationPut(
+		ctx, ue.Suci)
+	apiUeAuthenticationsAuthCtxId5gAkaConfirmationPutRequest = apiUeAuthenticationsAuthCtxId5gAkaConfirmationPutRequest.ConfirmationData(*confirmData)
+	confirmResult, httpResponse, err := client.DefaultAPI.UeAuthenticationsAuthCtxId5gAkaConfirmationPutExecute(apiUeAuthenticationsAuthCtxId5gAkaConfirmationPutRequest)
+	if httpResponse != nil {
+		defer func() {
+			if closeErr := httpResponse.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SendAuth5gAkaConfirmRequest response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
 	if err == nil {
-		response = &eapSession
+		return confirmResult, nil, nil
 	} else if httpResponse != nil {
-		if httpResponse.Status != err.Error() {
-			err1 = err
-			return response, problemDetails, err1
-		}
 		switch httpResponse.StatusCode {
 		case 400, 500:
-			problem := err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-			problemDetails = &problem
+			if problem, ok := openapi.ErrorModel[models.ProblemDetails](err); ok {
+				return nil, &problem, nil
+			}
+			return nil, nil, err
+		}
+		// A status this switch does not name still failed, so it is reported rather than returned
+		// as a success with nothing in it.
+		return nil, nil, err
+	} else {
+		return nil, nil, openapi.ReportError("server no response")
+	}
+}
+
+func SendEapAuthConfirmRequest(ctx context.Context, ue *amfContext.AmfUe, eapMsg nasType.EAPMessage) (
+	response *models.EapSession, problemDetails *models.ProblemDetails, err1 error,
+) {
+	ausfUri, err := ausfRootUri(ue.AuthenticationCtx.Links, LinkKeyEapSession)
+	if err != nil {
+		logger.ConsumerLog.Errorf("AUSF confirmation URI failed: %+v", err)
+		return nil, nil, err
+	}
+
+	configuration := Nausf_UEAuthentication.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = ausfUri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	client := Nausf_UEAuthentication.NewAPIClient(configuration)
+
+	eapPayload := base64.StdEncoding.EncodeToString(eapMsg.GetEAPMessage())
+	eapSession := models.NewEapSessionWithDefaults()
+	eapSession.SetEapPayload(eapPayload)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	ctx, span := tracer.Start(ctx, "HTTP POST ausf/ue-authentications/{authCtxId}/eap-session")
+	defer span.End()
+
+	span.SetAttributes(
+		attribute.String("http.method", "POST"),
+		attribute.String("nf.target", "ausf"),
+		attribute.String("net.peer.name", ausfUri),
+		attribute.String("plmn.id", ue.PlmnId.GetMcc()+ue.PlmnId.GetMnc()),
+	)
+
+	apiEapAuthMethodRequest := client.DefaultAPI.EapAuthMethod(ctx, ue.Suci)
+	apiEapAuthMethodRequest = apiEapAuthMethodRequest.EapSession(*eapSession)
+	eapSessionRsp, httpResponse, err := client.DefaultAPI.EapAuthMethodExecute(apiEapAuthMethodRequest)
+	if httpResponse != nil {
+		defer func() {
+			if closeErr := httpResponse.Body.Close(); closeErr != nil {
+				logger.ConsumerLog.Errorf("SendEapAuthConfirmRequest response body cannot close: %+v", closeErr)
+			}
+		}()
+	}
+	if err == nil {
+		response = eapSessionRsp
+	} else if httpResponse != nil {
+		switch httpResponse.StatusCode {
+		case 400, 500:
+			if problem, ok := openapi.ErrorModel[models.ProblemDetails](err); ok {
+				problemDetails = &problem
+			} else {
+				err1 = err
+			}
+		default:
+			err1 = err
 		}
 	} else {
 		err1 = openapi.ReportError("server no response")
